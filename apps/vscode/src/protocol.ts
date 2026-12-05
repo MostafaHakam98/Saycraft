@@ -143,7 +143,7 @@ export type AutopilotRuleKey = import('../../desktop/src/remote/autopilot-policy
 export type AutopilotRuleAction = import('../../desktop/src/remote/autopilot-policy.js').RuleAction;
 export interface AutopilotItemView {
   id: string; text: string; kind: 'task' | 'gate'; state: import('../../desktop/src/remote/autopilot-policy.js').ItemState; source: 'roadmap' | 'jarvis' | 'review' | 'endpoint';
-  until?: string; note?: string; verdict?: string; commit?: string; summary?: string; detail?: string; startedAt?: number; endedAt?: number;
+  until?: string; note?: string; verdict?: string; commit?: string; reviewNote?: string; summary?: string; detail?: string; startedAt?: number; endedAt?: number;
   mission?: { name: string; state: string; agent: AgentId; steps: { title: string; state: string }[]; waiting?: string };
 }
 export interface AutopilotDecisionView { id: string; kind: string; text: string; options: { value: string; label: string }[]; createdAt: number; mission?: string; stop?: boolean }
@@ -153,7 +153,7 @@ export interface AutopilotView {
   criteria?: { text: string; mark: 'todo' | 'done' | 'dropped' }[];
   agent: AgentId; fallbacks: AgentId[]; reviewer?: AgentId; mode: 'ask' | 'auto' | 'full';
   rules: Record<AutopilotRuleKey, AutopilotRuleAction>; preset: string; answerWithinHours: number; whileWaiting: 'continue' | 'hold'; digestHours: number; destinations: string[];
-  commit: boolean; branch?: string; afterItem?: string; limits: import('../../desktop/src/remote/autopilot-policy.js').Limits;
+  commit: boolean; branch?: string; afterItem?: string; pushBranches?: boolean; limits: import('../../desktop/src/remote/autopilot-policy.js').Limits;
   state: import('../../desktop/src/remote/autopilot-policy.js').AutopilotState; hold?: string; verdict?: string;
   items: AutopilotItemView[]; decisions: AutopilotDecisionView[]; quota: { agent: AgentId; text: string; out: boolean }[];
   log: { at: number; text: string; level: 'info' | 'good' | 'warn' | 'bad' }[];
@@ -183,7 +183,7 @@ export const AutopilotSpecSchema = z.object({
   playbook: z.string().max(4000), agent: agentId, fallbacks: z.array(agentId).max(2), reviewer: agentId.optional(), mode: z.enum(['ask', 'auto', 'full']),
   rules: z.object({ plan: ruleAction, checkpoint: ruleAction, failure: ruleAction, blocked: ruleAction, restart: ruleAction, budget: ruleAction, roadmap: ruleAction, review: ruleAction, endpoint: ruleAction, quota: ruleAction, item: ruleAction }),
   answerWithinHours: z.number().int().min(0).max(168), whileWaiting: z.enum(['continue', 'hold']), digestHours: z.number().int().min(0).max(72),
-  destinations: z.array(z.string().min(1).max(260)).min(1).max(6), commit: z.boolean(), branch: z.string().max(100).optional(), afterItem: command.optional(),
+  destinations: z.array(z.string().min(1).max(260)).min(1).max(6), commit: z.boolean(), branch: z.string().max(100).optional(), afterItem: command.optional(), pushBranches: z.boolean().optional(),
   limits: z.object({ itemMinutes: z.number().int().min(10).max(480), hours: z.number().int().min(1).max(336), retries: z.number().int().min(0).max(5), endpointRounds: z.number().int().min(0).max(5), reserve: z.number().int().min(0).max(50) }),
 });
 /** The Autopilot view's requests. check: readiness without starting. draft: define the workflow together with an agent. */

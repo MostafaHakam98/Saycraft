@@ -1,6 +1,6 @@
 import type { AgentId } from './agents/types.js';
 import type { AutopilotDecisionView, AutopilotHostMessage, AutopilotItemView, AutopilotRequest, AutopilotSnapshot, AutopilotView as Autopilot } from './protocol.js';
-import { DEFAULT_LIMITS, PRESETS, RULES, RULE_ACTIONS, presetOf, presetRules, type AutopilotDraft, type Preset, type ReadinessCheck, type RoadmapPreview, type RuleAction, type RuleKey } from '../../desktop/src/remote/autopilot-policy.js';
+import { DEFAULT_ANSWER_HOURS, DEFAULT_LIMITS, PRESETS, RULES, RULE_ACTIONS, presetOf, presetRules, type AutopilotDraft, type Preset, type ReadinessCheck, type RoadmapPreview, type RuleAction, type RuleKey } from '../../desktop/src/remote/autopilot-policy.js';
 
 /**
  * The Autopilot pane: define an endpoint and a roadmap, choose when Jarvis comes back to you, start, and follow progress.
@@ -39,7 +39,7 @@ interface Form {
   notes: HTMLTextAreaElement; draft: HTMLButtonElement; draftOut: HTMLElement;
   agent: HTMLSelectElement; fallbacks: HTMLElement; reviewer: HTMLSelectElement; mode: HTMLSelectElement;
   preset: HTMLElement; presetHint: HTMLElement; rules: Map<RuleKey, HTMLSelectElement>; answerWithin: HTMLInputElement; whileWaiting: HTMLSelectElement; digest: HTMLInputElement; destinations: HTMLElement;
-  commit: HTMLInputElement; branch: HTMLInputElement; afterItem: HTMLInputElement;
+  commit: HTMLInputElement; branch: HTMLInputElement; afterItem: HTMLInputElement; pushBranches: HTMLInputElement;
   hours: HTMLInputElement; itemMinutes: HTMLInputElement; retries: HTMLInputElement; rounds: HTMLInputElement; reserve: HTMLInputElement;
   problem: HTMLElement; checks: HTMLElement; save: HTMLButtonElement; check: HTMLButtonElement; start: HTMLButtonElement;
 }
@@ -296,11 +296,11 @@ export class AutopilotView {
     this.section(card, 'log', autopilot.log, () => card.log.replaceChildren(...[...autopilot.log].reverse().slice(0, 30).map(entry => {
       const row = node('li', '', 'apLogRow'); row.dataset.level = entry.level; row.append(node('time', clock(entry.at)), node('span', entry.text)); return row;
     })));
-    this.section(card, 'rules', [autopilot.rules, autopilot.answerWithinHours, autopilot.whileWaiting, autopilot.doneWhen, autopilot.commit, autopilot.branch, autopilot.afterItem, autopilot.playbook], () => {
+    this.section(card, 'rules', [autopilot.rules, autopilot.answerWithinHours, autopilot.whileWaiting, autopilot.doneWhen, autopilot.commit, autopilot.pushBranches, autopilot.branch, autopilot.afterItem, autopilot.playbook], () => {
       const entries: [string, string][] = [['Endpoint', autopilot.endpoint], ...(autopilot.doneWhen ? [['Done when', autopilot.doneWhen] as [string, string]] : []),
         ...RULES.map(rule => [rule.label, RULE_ACTIONS.find(action => action.value === autopilot.rules[rule.key])!.label] as [string, string]),
-        ['Unanswered questions', autopilot.answerWithinHours ? `Default after ${autopilot.answerWithinHours} h` : 'Keep waiting'], ['While one item waits', autopilot.whileWaiting === 'continue' ? 'Others continue' : 'Everything holds'],
-        ['Commits', autopilot.commit ? `Each item${autopilot.branch ? ` on ${autopilot.branch}` : ''}` : 'Left uncommitted'], ...(autopilot.afterItem ? [['After each item', autopilot.afterItem] as [string, string]] : []),
+        ['Unanswered questions', autopilot.answerWithinHours ? `Default after ${autopilot.answerWithinHours} h` : 'Keep waiting'], ['Roadmap order', autopilot.whileWaiting === 'continue' ? 'Items are independent' : 'Strictly in order'],
+        ['Commits', autopilot.commit ? `Each item${autopilot.branch ? ` on ${autopilot.branch}` : ''}` : 'Left uncommitted'], ['Agents push', autopilot.pushBranches ? 'Feature branches, no force' : 'Never'], ...(autopilot.afterItem ? [['After each item', autopilot.afterItem] as [string, string]] : []),
         ...(autopilot.playbook ? [['Standing instructions', autopilot.playbook] as [string, string]] : [])];
       card.rules.replaceChildren(...entries.flatMap(([label, value]) => [node('dt', label), node('dd', value)]));
     });
@@ -309,7 +309,7 @@ export class AutopilotView {
     const row = node('li', '', 'apItem'); row.dataset.state = item.state; row.dataset.kind = item.kind;
     const head = node('div', '', 'apItemHead');
     head.append(node('span', item.kind === 'gate' && !['done', 'skipped'].includes(item.state) ? '⛩' : ITEM[item.state].icon, 'apItemIcon'), node('span', item.text, 'apItemText'));
-    const tags = [item.kind === 'gate' ? 'Gate' : '', SOURCE[item.source], item.verdict && item.state === 'done' ? item.verdict : '', item.commit ?? ''].filter(Boolean);
+    const tags = [item.kind === 'gate' ? 'Gate' : '', SOURCE[item.source], item.verdict && item.state === 'done' ? item.verdict : '', item.reviewNote && item.state === 'done' ? 'not reviewed' : '', item.commit ?? ''].filter(Boolean);
     for (const tag of tags) head.append(node('span', tag, 'apTag'));
     row.append(head);
     const lines = [item.note, item.until ? `Opens when \`${item.until}\` passes` : '', item.summary].filter((line): line is string => !!line);
@@ -396,8 +396,8 @@ export class AutopilotView {
       notes: area('Answers to Jarvis\'s questions, or anything to change ("use M6 instead", "Codex reviews", "ask me before roadmap changes").', 2, 3000), draft: button('Suggest with Jarvis', 'secondary'), draftOut: node('div', '', 'apDraftOut'),
       agent: select(AGENTS.map(id => [id, title(id)])), fallbacks: node('div', '', 'apChecks'), reviewer: select([['none', 'No review'], ...AGENTS.map(id => [id, title(id)] as [string, string])]),
       mode: select([['full', 'Edit and run commands without asking (unattended)'], ['auto', 'Edit without asking; ask my phone before commands'], ['ask', 'Ask my phone before each edit and command']]),
-      preset: node('div', '', 'apPresets'), presetHint: node('p', '', 'apHint'), rules: new Map(), answerWithin: this.number(0, 0, 168), whileWaiting: select([['continue', 'Continue with other items'], ['hold', 'Hold everything']]),
-      digest: this.number(6, 0, 72), destinations: node('div', '', 'apChecks'), commit: node('input'), branch: text('FT-roadmap-HA', 100), afterItem: text('Optional, for example: git push -u origin HEAD', 300),
+      preset: node('div', '', 'apPresets'), presetHint: node('p', '', 'apHint'), rules: new Map(), answerWithin: this.number(0, 0, 168), whileWaiting: select([['hold', 'In order: each item builds on the ones before it'], ['continue', 'Independent: others continue while one waits']]),
+      digest: this.number(6, 0, 72), destinations: node('div', '', 'apChecks'), commit: node('input'), pushBranches: node('input'), branch: text('FT-roadmap-HA', 100), afterItem: text('Optional, for example: git push -u origin HEAD', 300),
       hours: this.number(DEFAULT_LIMITS.hours, 1, 336), itemMinutes: this.number(DEFAULT_LIMITS.itemMinutes, 10, 480), retries: this.number(DEFAULT_LIMITS.retries, 0, 5), rounds: this.number(DEFAULT_LIMITS.endpointRounds, 0, 5), reserve: this.number(DEFAULT_LIMITS.reserve, 0, 50),
       problem: node('p', '', 'apProblem'), checks: node('ul', '', 'apChecklist'), save: button('Save draft'), check: button('Check readiness'), start: button('Save and start', 'primary'),
     };
@@ -447,13 +447,15 @@ export class AutopilotView {
       row.append(label, choice); table.append(row);
     }
     const checkins = this.group(5, 'When Jarvis comes back to you', 'Choose a preset or decide per situation. Telegram carries the questions with buttons; email gets a copy if chosen.',
-      form.preset, form.presetHint, table, this.row(this.field('If I do not answer within (hours)', form.answerWithin, '0 keeps waiting. Otherwise Jarvis takes the default and tells you.'), this.field('While one item waits for me', form.whileWaiting)),
+      form.preset, form.presetHint, table, this.row(this.field('If I do not answer within (hours)', form.answerWithin, '0 keeps waiting. Otherwise Jarvis takes the default and tells you.'), this.field('Roadmap order', form.whileWaiting, 'In order: an item starts only after every earlier one is done or skipped (stacked branches). Independent: items may run past one that waits for you.')),
       this.row(this.field('Progress digest every (hours)', form.digest, '0 turns digests off.'), this.field('Send to', form.destinations)));
     // 6 Delivery and limits
     form.commit.type = 'checkbox';
-    const commit = node('label', '', 'apCheck'); commit.append(form.commit, node('span', 'Commit each finished item (requires a clean working tree)'));
-    const delivery = this.group(6, 'Delivery and limits', 'Autopilot never pushes or merges by itself. Your after-item command may, and gates wait for you.',
-      commit, this.row(this.field('Branch', form.branch, 'Created or switched to at start. Never main, devel or similar.'), this.field('After each item, run', form.afterItem)),
+    const commit = node('label', '', 'apCheck'); commit.append(form.commit, node('span', 'Commit each finished item (changes made before an item started stay out of its commit)'));
+    form.pushBranches.type = 'checkbox';
+    const push = node('label', '', 'apCheck'); push.append(form.pushBranches, node('span', 'Agents may push feature branches and rebase or merge locally (never by force, never a protected branch). For roadmaps whose items open their own merge requests.'));
+    const delivery = this.group(6, 'Delivery and limits', 'Autopilot itself never pushes or merges. Agents push only if you allow it below; your after-item command may, and gates wait for you.',
+      commit, push, this.row(this.field('Branch', form.branch, 'Created or switched to at start. Never main, devel or similar.'), this.field('After each item, run', form.afterItem)),
       this.row(this.field('Run for at most (hours)', form.hours), this.field('Minutes per item', form.itemMinutes)), this.row(this.field('Retries per failing step', form.retries), this.field('Endpoint fix rounds', form.rounds)));
     const footer = node('footer', '', 'apEditorFooter'); const cancel = button('Cancel', 'ghost', () => this.closeEditor());
     footer.append(form.problem, form.checks, node('div', '', 'apSpacer'), cancel, form.check, form.save, form.start);
@@ -502,12 +504,12 @@ export class AutopilotView {
     form.mode.value = autopilot?.mode ?? (snapshot.autoAllowed ? 'full' : 'ask');
     for (const [key, select] of form.rules) select.value = (autopilot?.rules ?? presetRules('balanced'))[key];
     paintPreset(form);
-    form.answerWithin.value = String(autopilot?.answerWithinHours ?? 0); form.whileWaiting.value = autopilot?.whileWaiting ?? 'continue'; form.digest.value = String(autopilot?.digestHours ?? 6);
+    form.answerWithin.value = String(autopilot?.answerWithinHours ?? DEFAULT_ANSWER_HOURS); form.whileWaiting.value = autopilot?.whileWaiting ?? 'hold'; form.digest.value = String(autopilot?.digestHours ?? 6);
     form.destinations.replaceChildren(...snapshot.destinations.map(destination => {
       const box = node('input'); box.type = 'checkbox'; box.value = destination.value; box.checked = (autopilot?.destinations ?? ['telegram']).includes(destination.value);
       const label = node('label', '', 'apCheck'); label.append(box, node('span', destination.label)); return label;
     }));
-    form.commit.checked = autopilot?.commit ?? true; form.branch.value = autopilot?.branch ?? ''; form.afterItem.value = autopilot?.afterItem ?? '';
+    form.commit.checked = autopilot?.commit ?? true; form.pushBranches.checked = autopilot?.pushBranches ?? false; form.branch.value = autopilot?.branch ?? ''; form.afterItem.value = autopilot?.afterItem ?? '';
     const limits = autopilot?.limits ?? DEFAULT_LIMITS;
     form.hours.value = String(limits.hours); form.itemMinutes.value = String(limits.itemMinutes); form.retries.value = String(limits.retries); form.rounds.value = String(limits.endpointRounds); form.reserve.value = String(limits.reserve);
   }
@@ -562,7 +564,7 @@ export class AutopilotView {
       fallbacks: [...form.fallbacks.querySelectorAll<HTMLInputElement>('input:checked')].map(box => box.value as AgentId),
       ...(form.reviewer.value !== 'none' ? { reviewer: form.reviewer.value as AgentId } : {}), mode: form.mode.value as 'ask' | 'auto' | 'full', rules,
       answerWithinHours: Math.min(Math.max(int(form.answerWithin, 0), 0), 168), whileWaiting: form.whileWaiting.value as 'continue' | 'hold', digestHours: Math.min(Math.max(int(form.digest, 6), 0), 72),
-      destinations: [...form.destinations.querySelectorAll<HTMLInputElement>('input:checked')].map(box => box.value), commit: form.commit.checked,
+      destinations: [...form.destinations.querySelectorAll<HTMLInputElement>('input:checked')].map(box => box.value), commit: form.commit.checked, ...(form.pushBranches.checked ? { pushBranches: true } : {}),
       ...(form.commit.checked && form.branch.value.trim() ? { branch: form.branch.value.trim() } : {}), ...(form.afterItem.value.trim() ? { afterItem: form.afterItem.value.trim() } : {}),
       limits: { hours: Math.min(Math.max(int(form.hours, 72), 1), 336), itemMinutes: Math.min(Math.max(int(form.itemMinutes, 90), 10), 480), retries: Math.min(Math.max(int(form.retries, 2), 0), 5),
         endpointRounds: Math.min(Math.max(int(form.rounds, 2), 0), 5), reserve: Math.min(Math.max(int(form.reserve, 10), 0), 50) },

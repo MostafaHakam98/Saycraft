@@ -8,9 +8,10 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { CatchupService } from './service.js';
 import { claudeFolder } from './collect.js';
+import { testGit } from '../fixtures/git.js';
 
 const exec = promisify(execFile);
-const git = (cwd: string, ...args: string[]) => exec('safe-git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args]);
+const git = (cwd: string, ...args: string[]) => testGit(['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args]);
 const receipt = (project: string, open: string) => `Work done.\n\n**Handoff · ${project}** · ✅ Completed\n\n- **Changed:** Added checkout\n- **Checks:** \`npm test\` passed (reported)\n- **State:** main, clean\n- **Open:** ${open}\n- **Next:** Choose sandbox or live\n- **Evidence:** \`src/checkout.ts\``;
 
 async function fixture(t: TestContext) {
@@ -18,7 +19,7 @@ async function fixture(t: TestContext) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const shop = join(root, 'shop'); const notes = join(root, 'notes');
   for (const repo of [shop, notes]) {
-    await mkdir(repo); await exec('safe-git', ['init', '-q', repo]);
+    await mkdir(repo); await testGit(['init', '-q', repo]);
     await writeFile(join(repo, 'README.md'), 'hello\n'); await git(repo, 'add', '.'); await git(repo, 'commit', '-qm', 'Initial');
   }
   const home = join(root, 'home'); const storage = join(root, 'storage');

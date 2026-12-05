@@ -8,6 +8,7 @@ import { CHECKPOINT_LIMITS, checkpointBudget } from './checkpoints.js';
 import type { Agent, AgentId } from './agents/types.js';
 import type { Memento, Platform } from './platform.js';
 import type { HostMessage } from './protocol.js';
+import { testGit } from './fixtures/git.js';
 
 const memory = (): Memento => {
   const values = new Map<string, unknown>();
@@ -110,7 +111,7 @@ test('real panel automatically checkpoints an agent edit and routes review/resto
   const root = await mkdtemp(join(tmpdir(),'jarvis-checkpoint-panel-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const cwd=join(root,'repo');await mkdir(cwd);
-  await promisify(execFile)('safe-git',['init',cwd]);
+  await testGit(['init', cwd]);
   await writeFile(join(cwd,'a.ts'),'my starting edit');
   // One more asset than the byte budget holds. Identical contents, so the shared store keeps a single copy.
   for (let i=0;i<=Math.ceil(CHECKPOINT_LIMITS.bytes/950_000);i++) await writeFile(join(cwd,'asset'+i+'.bin'),Buffer.alloc(950_000));

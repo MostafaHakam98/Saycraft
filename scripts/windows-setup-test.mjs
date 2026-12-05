@@ -12,6 +12,9 @@ for(const tool of manifest.components.filter(item=>item.method==='npm')) {
   assert.match(tool.package,/^@(openai|google)\/[a-z-]+$/); assert.match(tool.version,/^\d+\.\d+\.\d+$/);
 }
 const shell = process.env.JARVIS_POWERSHELL ?? (process.platform==='win32'?'powershell.exe':'pwsh');
-const result = spawnSync(shell,['-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/windows-setup-test.ps1'],{stdio:'inherit'});
+// Started from pwsh 7 (as CI's npm step is), Windows PowerShell 5.1 inherits pwsh's module path and cannot load parts of its
+// own modules (Get-FileHash goes missing). Without PSModulePath it builds its own default path.
+const env = { ...process.env }; if (/powershell(\.exe)?$/i.test(shell)) for (const key of Object.keys(env)) if (key.toLowerCase() === 'psmodulepath') delete env[key];
+const result = spawnSync(shell,['-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/windows-setup-test.ps1'],{stdio:'inherit',env});
 if(result.error) throw new Error('PowerShell is required for setup verification. Set JARVIS_POWERSHELL to a portable pwsh executable.',{cause:result.error});
 process.exitCode = result.status ?? 1;

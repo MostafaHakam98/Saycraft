@@ -1250,3 +1250,24 @@ test('an unattended Autopilot turn runs in full with Jarvis approving, refuses w
   await strict.send('Unattended but not allowed', false, undefined, { via: 'telegram', modeCeiling: 'full', unattended: true });
   assert.equal(agents.claude.runs[2]!.mode, 'ask', 'an Ask phone ceiling also holds unattended work back');
 });
+
+test('an unattended turn tells the agent so, and the Autopilot\'s push allowance reaches Jarvis\'s refusal check', async () => {
+  const { chat, agents } = fixture();
+  chat.setMode('full');
+  const answers: string[] = [];
+  agents.claude.script = async hooks => {
+    for (const title of ['Bash git push origin FT-forms-HA', 'Bash git push --force origin FT-forms-HA', 'Bash git push origin devel']) {
+      const answer = await hooks.ask({ kind: 'permission', title, canAlways: false }, new AbortController().signal);
+      answers.push(`${title}=${answer.kind === 'permission' ? answer.decision : '?'}`);
+    }
+    hooks.emit({ type: 'done', summary: '1s' });
+  };
+  await chat.send('Publish the branch', false, undefined, { via: 'telegram', modeCeiling: 'full', unattended: true, allow: { branches: true } });
+  assert.equal(agents.claude.runs[0]!.unattended, true, 'the agent must ask instead of allowing outright');
+  assert.deepEqual(answers, ['Bash git push origin FT-forms-HA=allow', 'Bash git push --force origin FT-forms-HA=deny', 'Bash git push origin devel=deny']);
+  agents.claude.script = async hooks => { hooks.emit({ type: 'done', summary: '1s' }); };
+  await chat.send('Local work', false);
+  assert.equal(agents.claude.runs[1]!.unattended, undefined, 'a local full-mode turn keeps allowing outright');
+  await chat.send('Phone work', false, undefined, { via: 'telegram', modeCeiling: 'full', allow: { branches: true } });
+  assert.equal(agents.claude.runs[2]!.unattended, undefined, 'the phone can never make a turn unattended');
+});

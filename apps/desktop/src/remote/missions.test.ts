@@ -135,8 +135,10 @@ test('unusable plans ask to retry, and limits keep the queue bounded', async con
   const f = await fixture(context); await f.create();
   f.reply('I could not decide.'); await f.missions.tick();
   assert.equal(f.missions.find('fix-bug').decision!.kind, 'planning-failed');
-  await f.create({ name: 'second' }); await f.create({ name: 'third' });
-  await assert.rejects(f.create({ name: 'fourth' }), /At most 3 missions/);
+  // The mission waiting for an answer holds no slot, so three more can open before the limit; a fourth cannot.
+  await f.create({ name: 'second' }); await f.create({ name: 'third' }); await f.create({ name: 'fourth' });
+  assert.equal(f.missions.openCount(), 3, 'a mission waiting for the owner does not count');
+  await assert.rejects(f.create({ name: 'fifth' }), /At most 3 missions/);
   await assert.rejects(f.create({ name: 'Bad Name' }), /lowercase/);
   assert.equal(f.missions.decisions().length, 1);
   await f.missions.abort('second'); assert.equal(f.missions.find('second').state, 'aborted');
@@ -146,16 +148,17 @@ test('unusable plans ask to retry, and limits keep the queue bounded', async con
 });
 
 test('a field that breaks a plan limit is dropped with a warning instead of rejecting the whole plan', async context => {
-  // The plan that ended a real mission in planning-failed: step 1 fine, step 2's chained check 436 characters long.
-  const long = (length: number) => `npx stylelint ${'src/views/forms/shared/FormTabs.module.css '.repeat(12)}`.slice(0, length);
-  assert.equal(long(436).length, 436);
+  // The plan that ended a real mission in planning-failed had a 436-character check; that now fits, and longer ones drop.
+  const long = (length: number) => `npx stylelint ${'src/views/forms/shared/FormTabs.module.css '.repeat(40)}`.slice(0, length);
+  assert.equal(long(1200).length, 1200);
+  assert.equal(parsePlan(plan([{ title: 'Lint', instructions: 'Lint.', verify: long(436) }])).steps[0]!.verify, long(436), 'the real 436-character check is kept');
   const parsed = parsePlan(plan([
     { title: 'Commit', instructions: 'Commit the Forms files.', verify: 'npm test -- forms' },
-    { title: 'Lint', instructions: 'Lint the styles.', verify: long(436) },
+    { title: 'Lint', instructions: 'Lint the styles.', verify: long(1200) },
     { title: 'Multi', instructions: 'Run two checks.', verify: 'npm test\nrm -rf /' },
     { title: 'List', instructions: 'Check twice.', verify: ['npm test', 'npm run build'], dependsOn: [1, 4, 9, 'x'] },
     { title: 'T'.repeat(200), instructions: 'i'.repeat(4500), verify: '   ' },
-  ], { finalVerify: long(346) }));
+  ], { finalVerify: long(1100) }));
   assert.equal(parsed.steps.length, 5, 'no step is lost');
   assert.equal(parsed.steps[0]!.verify, 'npm test -- forms', 'a usable command is kept');
   assert.deepEqual(parsed.steps.slice(1).map(step => step.verify), [undefined, undefined, undefined, undefined]);
@@ -163,11 +166,11 @@ test('a field that breaks a plan limit is dropped with a warning instead of reje
   assert.equal(parsed.steps[4]!.title.length, 160); assert.equal(parsed.steps[4]!.instructions.length, 4000);
   assert.equal(parsed.finalVerify, undefined);
   assert.deepEqual(parsed.warnings, [
-    'Step 2: its verification command was dropped because it had 436 characters, over the 300 limit, so the step runs without automatic verification.',
+    'Step 2: its verification command was dropped because it had 1200 characters, over the 1000 limit, so the step runs without automatic verification.',
     'Step 3: its verification command was dropped because it spanned more than one line, so the step runs without automatic verification.',
     'Step 4: its verification command was dropped because it was a list, not one command, so the step runs without automatic verification, and dependencies that were not earlier steps were removed.',
     'Step 5: its instructions were cut from 4500 to 4000 characters.',
-    'The final verification command was dropped because it had 346 characters, over the 300 limit.',
+    'The final verification command was dropped because it had 1100 characters, over the 1000 limit.',
   ]);
 
   // The same plan numbered its dependencies from 0 ("step 2 after [0]"), which is never a valid step number.
@@ -178,15 +181,15 @@ test('a field that breaks a plan limit is dropped with a warning instead of reje
 
   // End to end: the mission reaches plan approval, and the owner sees what changed.
   const f = await fixture(context); await f.create();
-  f.reply(plan([{ title: 'Commit', instructions: 'Commit.', verify: 'npm test -- forms', dependsOn: [] }, { title: 'Lint', instructions: 'Lint.', verify: long(436), dependsOn: [0] }], { finalVerify: long(346), risks: ['Rebase conflicts'] }));
+  f.reply(plan([{ title: 'Commit', instructions: 'Commit.', verify: 'npm test -- forms', dependsOn: [] }, { title: 'Lint', instructions: 'Lint.', verify: long(1200), dependsOn: [0] }], { finalVerify: long(1100), risks: ['Rebase conflicts'] }));
   await f.missions.tick();
-  assert.match(f.specs[0]!.prompt, /single line of at most 300 characters/, 'the planner is told the limit');
+  assert.match(f.specs[0]!.prompt, /single line of at most 1000 characters/, 'the planner is told the limit');
   const mission = f.missions.find('fix-bug');
   assert.equal(mission.decision!.kind, 'plan');
   assert.equal(mission.steps[1]!.verify, undefined); assert.equal(mission.finalVerify, undefined);
   assert.match(mission.decision!.text, /Verify: none \(agent claim only\)/);
   assert.deepEqual(mission.steps[1]!.dependsOn, [1]);
-  assert.match(mission.decision!.text, /Risks: Rebase conflicts; Step dependencies were numbered from 0, so Jarvis renumbered them from 1\.; Step 2: its verification command was dropped because it had 436 characters/);
+  assert.match(mission.decision!.text, /Risks: Rebase conflicts; Step dependencies were numbered from 0, so Jarvis renumbered them from 1\.; Step 2: its verification command was dropped because it had 1200 characters/);
   assert.ok(mission.log.some(entry => /^Plan adjusted: Step dependencies/.test(entry.text)), 'the change is in the mission log');
 });
 
@@ -233,4 +236,34 @@ test('a restart, host stop or abort during verification never reruns the step an
   await g.missions.abort('fix-bug'); await running;
   assert.equal(g.missions.find('fix-bug').state, 'aborted'); assert.equal(g.missions.find('fix-bug').steps[0]!.state, 'interrupted');
   assert.match(g.reports.at(-1)!, /Mission fix-bug: aborted/);
+});
+
+test('a retry keeps what the last attempt reported, every run is counted, reasons are logged, and the planner sets time limits', async context => {
+  const f = await fixture(context); await f.create();
+  f.reply(plan([{ title: 'Stack', instructions: 'Run the e2e stack.', verify: 'npm run e2e', minutes: 90, verifyMinutes: 25 }], { finalVerify: 'npm run check', finalVerifyMinutes: 20 }));
+  await f.missions.tick();
+  let mission = f.missions.find('fix-bug');
+  assert.match(f.missions.planText(mission), /1\. Stack \[up to 90 min\]\n {3}Verify: `npm run e2e` \(25 min\)/);
+  assert.match(f.specs[0]!.prompt, /sets "minutes"[\s\S]*Jarvis reads your reply/, 'the planner is told about time limits and machine-read replies');
+  await f.missions.decide('fix-bug', mission.decision!.id, 'approve');
+  const timeouts: number[] = [];
+  Object.assign(f.host, { verify: async (command: string, _cwd: string, _signal: AbortSignal, timeoutMs: number) => { f.verified.push(command); timeouts.push(timeoutMs); return { exitCode: 0, passed: true, output: 'ok', durationMs: 5 }; } });
+  f.reply('E2E_PASSWORD is not set.\nSTEP RESULT: blocked - E2E_PASSWORD is not set in this worktree');
+  await f.missions.tick();
+  mission = f.missions.find('fix-bug');
+  assert.equal(mission.decision!.kind, 'step-failed');
+  assert.match(mission.log.at(-1)!.text, /Waiting for you: step-failed\. Step 1 "Stack": The agent reported it was blocked: E2E_PASSWORD/, 'the reason stays in the log');
+  await f.missions.decide('fix-bug', mission.decision!.id, 'retry');
+  mission = f.missions.find('fix-bug');
+  assert.match(mission.steps[0]!.problem!, /^The owner chose to retry without new instructions\. The previous attempt reported:\nThe agent reported it was blocked: E2E_PASSWORD/);
+  f.reply('Used the isolated stack.\nSTEP RESULT: done');
+  await f.missions.tick();
+  assert.match(f.specs.at(-1)!.prompt, /The owner chose to retry[\s\S]*E2E_PASSWORD/, 'the retried attempt is briefed on the wall it hit');
+  assert.match(f.specs.at(-1)!.prompt, /Jarvis reads your reply/);
+  mission = f.missions.find('fix-bug');
+  assert.ok(mission.log.some(entry => /Step 1 started \(claude, attempt 1, run 2\)/.test(entry.text)), 'a retry shows as a second run');
+  assert.equal(mission.steps[0]!.runs, 2);
+  await f.missions.tick();
+  assert.deepEqual(timeouts, [25 * 60_000, 20 * 60_000], 'the planner\'s verification times are used');
+  assert.equal(f.missions.find('fix-bug').state, 'done');
 });

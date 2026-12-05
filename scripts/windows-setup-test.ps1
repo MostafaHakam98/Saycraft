@@ -7,6 +7,8 @@ $setup = Join-Path $root 'apps/desktop/resources/windows/Install-Tools.ps1'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('jarvis-setup-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 function Check($condition, [string]$message) { if (!$condition) { throw $message } }
+# Windows PowerShell 5.1 emits a JSON array as one object; passing it through ForEach-Object yields its items on both editions.
+function Read-JsonArray([string]$Path) { return @(Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json | ForEach-Object { $_ }) }
 try {
     foreach ($file in @($setup, (Join-Path (Split-Path $setup) 'Setup-Helpers.ps1'))) {
         $errors = $null; $tokens = $null
@@ -30,7 +32,7 @@ try {
     Write-Output 'PASS setup selections: empty, native, npm dependencies, duplicates, agreements, no side effects and invalid input'
 
     $fixture = Join-Path $work 'download.bin'; Set-Content -LiteralPath $fixture -Value 'original'
-    $sha = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
+    $sha = Get-Sha256 $fixture
     Assert-DownloadHash $fixture $sha
     Add-Content -LiteralPath $fixture -Value 'changed'
     $rejected = $false
@@ -73,7 +75,7 @@ try {
         $env:OS = 'Windows_NT'; $env:LOCALAPPDATA = $work; $env:APPDATA = $work; $env:USERPROFILE = $work
         $tools = Join-Path $work 'existing tools'
         & $setup -ComponentsCsv 'claude,codex,gemini' -ToolsRoot $tools | Out-Null
-        $report = @(Get-Content -LiteralPath (Join-Path $tools 'setup-report.json') -Raw | ConvertFrom-Json)
+        $report = Read-JsonArray (Join-Path $tools 'setup-report.json')
         Check ($report.Count -eq 3 -and @($report | Where-Object status -ne 'existing').Count -eq 0) 'Existing CLIs must be retained without downloads or runtime replacement.'
         Check (!(Test-Path -LiteralPath (Join-Path $tools 'node'))) 'Existing CLIs need no new private Node.'
         $blocked = Join-Path $work 'agreement blocked'
@@ -84,7 +86,7 @@ try {
         $offline = Join-Path $work 'offline tools'
         $rejected = $false
         try { & $setup -ComponentsCsv 'claude,codex' -ToolsRoot $offline | Out-Null } catch { $rejected = $_.Exception.Message -like '*optional tools failed*' }
-        $report = @(Get-Content -LiteralPath (Join-Path $offline 'setup-report.json') -Raw | ConvertFrom-Json)
+        $report = Read-JsonArray (Join-Path $offline 'setup-report.json')
         Check $rejected 'Offline selected installations must fail visibly.'
         Check (@($report | Where-Object { $_.component -eq 'claude' -and $_.status -eq 'existing' }).Count -eq 1) 'One failed tool must not invalidate an existing independent CLI.'
         Check (@($report | Where-Object status -eq 'failed').Count -eq 2) 'Both failed implicit Node and dependent Codex must be recorded.'

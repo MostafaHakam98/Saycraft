@@ -5,7 +5,7 @@ import { appendFile } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { AutopilotHostMessage, AutopilotRequest, AutopilotSnapshot, AutopilotView, MissionRequest, RemoteSheet, RoutineRequest, RoutinesSnapshot } from '../../../vscode/src/protocol.js';
-import { Autopilots, specFromDraft, type Autopilot, type AutopilotDecision, type AutopilotSpec } from './autopilot.js';
+import { Autopilots, DEFAULT_ANSWER_HOURS, specFromDraft, type Autopilot, type AutopilotDecision, type AutopilotSpec } from './autopilot.js';
 import { AUTOPILOT_OPTION_LABEL, DEFAULT_LIMITS, presetOf, presetRules, type AutopilotOption } from './autopilot-policy.js';
 import { renderRoadmap } from './roadmap.js';
 import { quotaLines } from './quota.js';
@@ -150,7 +150,7 @@ export class RemoteControl {
         const id = mission.decision?.id; await this.announce(mission); if (id) this.announced.add(id);
       },
       provider: mission => this.autopilots?.provider(mission), limited: (mission, resetsAt) => this.autopilots?.limited(mission, resetsAt),
-      run: (spec, signal) => this.runSession({ id: `mission-${spec.session}`, name: spec.name, agent: spec.agent, mode: spec.mode, prompt: spec.prompt },
+      run: (spec, signal) => this.runSession({ id: `mission-${spec.session}`, name: spec.name, agent: spec.agent, mode: spec.mode, prompt: spec.prompt, ...(spec.allow ? { allow: spec.allow } : {}) },
         { repository: spec.repository, repositoryPath: spec.repositoryPath, label: `Mission ${spec.name}` }, signal) });
     this.autopilots = new Autopilots({ state: options.state, pairing: () => this.bridge.pairing, available: working, outbox: this.outbox, missions: this.missions,
       resolve: name => this.repositories.resolve(name), autoAllowed: () => this.autoAllowed, blocked: () => this.routines.busy, changed: () => this.jobsChanged(),
@@ -443,7 +443,9 @@ export class RemoteControl {
     const autopilot = this.autopilots?.owns(mission);
     const item = autopilot?.items.find(entry => entry.mission === mission.id);
     const head = autopilot ? `Autopilot ${autopilot.name}${item ? ` · "${clipText(item.text, 80)}"` : ''} needs you (${decision.kind}, /decide ${decision.id})` : `Mission ${mission.name} needs you (${decision.kind}, /decide ${decision.id})`;
-    await this.ask(`${head}:\n${decision.text}`, `decision:${mission.id}`,
+    // Buttons carry no text; a blocked or failing step usually needs instructions, so say how to send them with a retry.
+    const hint = decision.options.includes('retry') && decision.step ? `\nTo retry with instructions for the agent: /decide ${decision.id} retry -- <what to do differently>` : '';
+    await this.ask(`${head}:\n${decision.text}${hint}`, `decision:${mission.id}`,
       decision.options.map(option => ({ mission: mission.name, decision: decision.id, option })), mission.owner);
   }
   /** An Autopilot decision: gates, roadmap changes, reviews, the endpoint, time limits. */
@@ -489,10 +491,11 @@ export class RemoteControl {
     const repo = this.repositories.resolve(scope.repository);
     if (repo.path !== scope.repositoryPath) throw new Error('The repository approval changed. Recreate the job for the approved folder.');
     if (!this.options.routineSession) throw new Error('Background execution is unavailable in this Jarvis build.');
-    // Unattended Autopilot turns: Claude runs with Jarvis approving its requests (within the refusal list); Codex and Gemini
-    // keep their sandboxed auto mode, which already runs commands in the workspace without asking. Never above the ceiling.
+    // Unattended Autopilot turns: Claude and Codex run with Jarvis answering their requests within the refusal list (Codex
+    // in a workspace sandbox with network access). Gemini's full mode cannot ask Jarvis, so it keeps Auto, which asks your
+    // phone before commands. Never above the ceiling.
     const allowed = this.options.settings.get<string>('remoteModeCeiling', 'ask') === 'auto';
-    const mode = (task.mode === 'auto' || task.mode === 'full') && !allowed ? 'ask' : task.mode === 'full' && task.agent !== 'claude' ? 'auto' : task.mode;
+    const mode = (task.mode === 'auto' || task.mode === 'full') && !allowed ? 'ask' : task.mode === 'full' && task.agent === 'gemini' ? 'auto' : task.mode;
     const session = this.options.routineSession({ ...task, mode }, repo.path);
     const store = stateStore(this.options.state);
     const bridge = new RemoteBridge({
@@ -812,19 +815,19 @@ export class RemoteControl {
         ...(autopilot.roadmapFile ? { roadmapFile: autopilot.roadmapFile } : {}), ...(autopilot.roadmapSection ? { roadmapSection: autopilot.roadmapSection } : {}),
         ...(autopilot.criteria?.length ? { criteria: autopilot.criteria } : {}), roadmap, playbook: autopilot.playbook, agent: autopilot.agent, fallbacks: autopilot.fallbacks,
         ...(autopilot.reviewer ? { reviewer: autopilot.reviewer } : {}), mode: autopilot.mode, rules: autopilot.rules, preset: presetOf(autopilot.rules), answerWithinHours: autopilot.answerWithinHours,
-        whileWaiting: autopilot.whileWaiting, digestHours: autopilot.digestHours, destinations: autopilot.destinations, commit: autopilot.commit, ...(autopilot.branch ? { branch: autopilot.branch } : {}),
+        whileWaiting: autopilot.whileWaiting, digestHours: autopilot.digestHours, destinations: autopilot.destinations, commit: autopilot.commit, ...(autopilot.branch ? { branch: autopilot.branch } : {}), ...(autopilot.pushBranches ? { pushBranches: true } : {}),
         ...(autopilot.afterItem ? { afterItem: autopilot.afterItem } : {}), limits: autopilot.limits, state: autopilot.state, ...(autopilot.hold ? { hold: autopilot.hold } : {}), ...(autopilot.verdict ? { verdict: autopilot.verdict } : {}),
         items: autopilot.items.map(item => {
           const mission = item.mission ? missions.find(entry => entry.id === item.mission) : undefined;
           return { id: item.id, text: item.text, kind: item.kind, state: item.state, source: item.source, ...(item.until ? { until: item.until } : {}), ...(item.note ? { note: item.note } : {}),
-            ...(item.verdict ? { verdict: item.verdict } : {}), ...(item.commit ? { commit: item.commit } : {}), ...(item.summary ? { summary: item.summary } : {}), ...(item.detail ? { detail: item.detail } : {}),
+            ...(item.verdict ? { verdict: item.verdict } : {}), ...(item.commit ? { commit: item.commit } : {}), ...(item.reviewNote ? { reviewNote: item.reviewNote } : {}), ...(item.summary ? { summary: item.summary } : {}), ...(item.detail ? { detail: item.detail } : {}),
             ...(item.startedAt ? { startedAt: item.startedAt } : {}), ...(item.endedAt ? { endedAt: item.endedAt } : {}),
             ...(mission && ['active', 'waiting'].includes(item.state) ? { mission: { name: mission.name, state: mission.state, agent: mission.agent, steps: mission.steps.map(step => ({ title: step.title, state: step.state })), ...(mission.decision ? { waiting: mission.decision.kind } : {}) } } : {}) };
         }),
         decisions, quota: quotaLines(quota, [...new Set([autopilot.agent, ...autopilot.fallbacks, ...(autopilot.reviewer ? [autopilot.reviewer] : [])])], autopilot.limits.reserve, now), log: autopilot.log.slice(-40),
         progress: { done: tasks.filter(item => item.state === 'done').length, total: tasks.length, failed: tasks.filter(item => item.state === 'failed').length, waiting: decisions.length },
         createdAt: autopilot.createdAt, ...(autopilot.startedAt ? { startedAt: autopilot.startedAt } : {}), ...(autopilot.finishedAt ? { finishedAt: autopilot.finishedAt } : {}),
-        ...(autopilot.deadlineAt ? { deadlineAt: autopilot.deadlineAt } : {}), usedMinutes: Math.round(autopilot.usedMs / 60_000), ...(autopilot.quotaUntil && autopilot.quotaUntil > now ? { quotaUntil: autopilot.quotaUntil } : {}),
+        ...(autopilot.deadlineAt ? { deadlineAt: autopilot.deadlineAt } : {}), usedMinutes: Math.round(this.autopilots.workMs(autopilot) / 60_000), ...(autopilot.quotaUntil && autopilot.quotaUntil > now ? { quotaUntil: autopilot.quotaUntil } : {}),
         ...(autopilot.digestHours && autopilot.state === 'running' ? { nextDigestAt: (autopilot.lastDigestAt ?? autopilot.startedAt ?? now) + autopilot.digestHours * 3_600_000 } : {}) };
     };
     return { paired: !!owner, connected: this.connected, autoAllowed: this.autoAllowed, repositories: repositories.map(repo => repo.name), ...(current ? { currentRepository: current } : {}),
@@ -929,7 +932,7 @@ export class RemoteControl {
       const lines = match[3]!.split('\n'); const roadmap = lines.filter(line => /^\s*[-*+]\s+/.test(line)).join('\n');
       const repo = this.repositories.resolve(match[2]!); const defaults = this.routineDefaults();
       const spec: AutopilotSpec = { name: match[1]!, repository: repo.name, endpoint: lines.filter(line => !/^\s*[-*+]\s+/.test(line)).join('\n').trim(), acceptance: [], roadmap, playbook: '',
-        agent: defaults.agent, fallbacks: [], mode: defaults.mode === 'auto' ? 'auto' : 'ask', rules: presetRules('balanced'), answerWithinHours: 0, whileWaiting: 'continue', digestHours: 6,
+        agent: defaults.agent, fallbacks: [], mode: defaults.mode === 'auto' ? 'auto' : 'ask', rules: presetRules('balanced'), answerWithinHours: DEFAULT_ANSWER_HOURS, whileWaiting: 'hold', digestHours: 6,
         destinations: ['telegram'], commit: false, limits: { ...DEFAULT_LIMITS } };
       const autopilot = await this.autopilots.define(spec, repo.path);
       return `Autopilot ${autopilot.name} saved with ${autopilot.items.length} roadmap item(s). Check it with /autopilot show ${autopilot.name}, then /autopilot start ${autopilot.name}.`;

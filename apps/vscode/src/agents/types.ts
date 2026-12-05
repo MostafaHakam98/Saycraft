@@ -71,7 +71,8 @@ export type AgentEvent = (
   | { type: 'background'; tasks: { id: string; label: string }[] }
 ) & { workerId?: string };
 
-export interface TurnInput extends RunOptions { text: string; mode: Mode; cwd: string; conversationId?: string; images?: ImageInput[]; voice?: boolean }
+/** unattended: a full-mode Autopilot turn; every permission request goes to the host, which applies Jarvis's refusal list. */
+export interface TurnInput extends RunOptions { text: string; mode: Mode; cwd: string; conversationId?: string; images?: ImageInput[]; voice?: boolean; unattended?: boolean }
 export interface Completion { instructions: string; prompt: string; cwd: string; model?: string; provider?: string; images?: ImageInput[] }
 export interface TurnHooks {
   emit(event: AgentEvent): void;

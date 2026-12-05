@@ -15,7 +15,9 @@ import { presetRules, DEFAULT_LIMITS, type Preset } from './autopilot-policy.js'
 const plan = (steps = [{ title: 'Do it', instructions: 'Implement the item.', verify: 'npm test' }]) => `Plan.\n\`\`\`json\n${JSON.stringify({ steps })}\n\`\`\``;
 type Responder = (spec: MissionSpec) => string | Promise<string>;
 
-async function fixture(context: { after(action: () => Promise<void>): void }, options: { files?: Record<string, string>; dirty?: boolean; branch?: string } = {}) {
+/** git: answers a call for one checkout first (return undefined to fall through to the single-checkout fake). */
+type GitHook = (args: string[], cwd: string) => string | undefined | Promise<string | undefined>;
+async function fixture(context: { after(action: () => Promise<void>): void }, options: { files?: Record<string, string>; dirty?: boolean; branch?: string; git?: GitHook } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'jarvis-autopilot-'));
   context.after(() => rm(directory, { recursive: true, force: true }));
   const state = new JsonFile<DesktopState>(join(directory, 'state.json'), { global: {}, folders: {} });
@@ -46,8 +48,9 @@ async function fixture(context: { after(action: () => Promise<void>): void }, op
     resolve: name => ({ path: `/repos/${name}` }),
     run: async spec => { specs.push(spec); now += 60_000; return respond(spec); },
     command: async command => { commands.push(command); const passed = results[command]?.shift() ?? true; return { exitCode: passed ? 0 : 1, passed, output: passed ? 'ok' : `FAIL in ${command}`, durationMs: 3 }; },
-    git: async args => {
+    git: async (args, cwd) => {
       git.push(args);
+      if (options.git) { const reply = await options.git(args, cwd); if (reply !== undefined) return reply; }
       if (args[0] === 'status') return dirty ? ' M src/settings.ts\n' : '';
       if (args[0] === 'rev-parse' && args.includes('--abbrev-ref')) return `${options.branch ?? 'feature/hive'}\n`;
       if (args[0] === 'rev-parse' && args.includes('--verify')) throw new Error('missing');
@@ -225,10 +228,13 @@ test('review and endpoint loops add fix items by the rules, then the run finishe
   assert.equal(review.agent, 'codex'); assert.equal(review.mode, 'ask'); assert.match(review.prompt, /read-only review[\s\S]*const settings = load/);
 });
 
-test('readiness blocks unsafe starts: dirty tree with commits, protected branches, a busy checkout', async context => {
+test('readiness blocks unsafe starts: protected branches, a busy checkout; earlier changes only warn', async context => {
   const f = await fixture(context, { dirty: true, branch: 'devel' });
   await f.autopilots.define(f.spec(), '/repos/hive');
-  await assert.rejects(f.autopilots.start('hive-fe'), /Working tree: 1 uncommitted change[\s\S]*Branch: Autopilot does not commit to devel/);
+  await assert.rejects(f.autopilots.start('hive-fe'), /Branch: Autopilot does not commit to devel/);
+  const dirty = (await f.autopilots.readiness(f.autopilots.find('hive-fe'))).find(check => check.id === 'git')!;
+  assert.equal(dirty.level, 'warning', 'commits leave earlier changes out, so a dirty tree no longer blocks');
+  assert.match(dirty.detail, /leaves them out of its commits/);
   await assert.rejects(f.autopilots.define(f.spec({ name: 'other', branch: 'main' }), '/repos/hive'), /does not commit to main/);
   f.setDirty(false);
   await f.autopilots.define(f.spec({ branch: 'FT-hive-roadmap-HA' }), '/repos/hive');
@@ -298,4 +304,141 @@ test('roadmap discovery finds checklists in Markdown roadmaps and skips dependen
   const found = await findRoadmaps(root);
   assert.deepEqual(found.map(item => item.file), ['docs/architecture/frontend-roadmap.md']);
   assert.equal(found[0]!.sections.find(section => section.title === 'M1')!.todo, 1);
+});
+
+/** Two checkouts: the main one (on its own branch, with a change from before the run) and a worktree on the Autopilot's branch. */
+function worktrees() {
+  const tree: Record<string, { head: string; branch: string; dirty: string }> = {
+    '/repos/hive': { head: 'm1', branch: 'FT-leaves-HA', dirty: ' D services/uploads/x.pdf\n' },
+    '/repos/hive/.wt/forms': { head: 'f1', branch: 'FT-forms-HA', dirty: '' },
+  };
+  const calls: string[] = [];
+  const hook: GitHook = (args, cwd) => {
+    const at = tree[cwd]; calls.push(`${cwd === '/repos/hive' ? 'main' : 'forms'}: ${args.join(' ')}`);
+    if (args[0] === 'worktree') return Object.entries(tree).map(([path, entry]) => `worktree ${path}\nHEAD ${entry.head}\nbranch refs/heads/${entry.branch}\n`).join('\n');
+    if (!at) return undefined;
+    if (args[0] === 'status') return at.dirty;
+    if (args[0] === 'rev-parse' && args.includes('--abbrev-ref')) return `${at.branch}\n`;
+    if (args[0] === 'rev-parse') return `${at.head}\n`;
+    if (args[0] === 'diff' && args.includes('--cached')) return at.dirty ? 'src/forms.ts\n' : '';
+    if (args[0] === 'diff') return cwd === '/repos/hive' ? '' : args.includes('--stat') ? ' src/forms.ts | 2 +-' : '+ export const forms = true;';
+    if (args[0] === 'commit') { at.head = `${at.head}c`; at.dirty = ''; return ''; }
+    return '';
+  };
+  return { tree, calls, hook };
+}
+
+test('work in a worktree is reviewed and committed there; the main checkout and its earlier change are left alone', async context => {
+  const w = worktrees();
+  const f = await fixture(context, { git: w.hook });
+  await f.autopilots.define(f.spec({ roadmap: '- [ ] Forms finish', reviewer: 'codex', branch: 'FT-forms-HA' }), '/repos/hive');
+  f.override(spec => spec.id.includes('-step-') ? (w.tree['/repos/hive/.wt/forms']!.dirty = ' M src/forms.ts\n', 'Finished Forms in its worktree.\nSTEP RESULT: done') : '');
+  const { checks } = await f.autopilots.start('hive-fe');
+  assert.match(checks.find(check => check.id === 'git')!.detail, /Clean[\s\S]*worktree \.wt\/forms; the main checkout is left alone/);
+  await f.until(() => f.autopilots.find('hive-fe').state === 'done', 'done');
+  const autopilot = f.autopilots.find('hive-fe');
+  assert.ok(!f.git.some(call => call[0] === 'checkout'), 'the main checkout is never switched to the worktree\'s branch');
+  assert.ok(w.calls.includes('forms: commit -q -m Forms finish\n\nAutopilot hive-fe: roadmap item (verified)'), 'the commit is made in the worktree');
+  assert.ok(!w.calls.some(call => call.startsWith('main: add') || call.startsWith('main: commit')), 'nothing is staged or committed in the main checkout');
+  assert.equal(autopilot.items[0]!.commit, 'f1c');
+  assert.equal(w.tree['/repos/hive']!.dirty, ' D services/uploads/x.pdf\n', 'the change from before the run is untouched');
+  const review = f.specs.find(spec => /-review-/.test(spec.id))!;
+  assert.match(review.prompt, /## worktree \.wt\/forms \(FT-forms-HA, since f1\)[\s\S]*export const forms = true/);
+  assert.match(review.prompt, /REVIEW: cannot-review/);
+  assert.ok(autopilot.log.some(entry => /FT-forms-HA is checked out in \.wt\/forms/.test(entry.text)));
+});
+
+test('a checkout the agent left on a detached HEAD is never committed to', async context => {
+  let detached = false;
+  const f = await fixture(context, { git: args => args[0] === 'rev-parse' && args.includes('--abbrev-ref') ? `${detached ? 'HEAD' : 'feature/hive'}\n` : undefined });
+  await f.autopilots.define(f.spec({ roadmap: '- [ ] Settings page' }), '/repos/hive');
+  f.override(spec => spec.id.includes('-step-') ? (detached = true, f.setDirty(true), 'Detached to compare.\nSTEP RESULT: done') : '');
+  await f.autopilots.start('hive-fe');
+  await f.until(() => f.autopilots.find('hive-fe').items[0]!.state === 'done', 'item done');
+  const autopilot = f.autopilots.find('hive-fe');
+  assert.ok(!f.git.some(call => call[0] === 'commit'), 'no commit on a detached HEAD');
+  assert.equal(autopilot.items[0]!.commit, undefined);
+  assert.ok(autopilot.log.some(entry => /Not committed: the main checkout is on a detached HEAD/.test(entry.text)));
+  const checks = await f.autopilots.readiness(autopilot);
+  assert.match(checks.find(check => check.id === 'branch')?.detail ?? '', /detached HEAD/, 'and a run cannot start that way');
+});
+
+test('in order: the same block twice sets the item aside, later items wait for your answer, and skipping continues', async context => {
+  const f = await fixture(context);
+  await f.autopilots.define(f.spec({ whileWaiting: 'hold' }), '/repos/hive');
+  f.override(
+    spec => spec.name.startsWith('hive-fe-1') && spec.id.includes('-step-') ? 'No password.\nSTEP RESULT: blocked - E2E_PASSWORD is not set in the environment' : '',
+    spec => spec.name.startsWith('hive-fe-1') && spec.id.includes('-step-') ? 'Still none.\nSTEP RESULT: blocked - E2E_PASSWORD is not set; the owner must export it' : '');
+  await f.autopilots.start('hive-fe');
+  await f.until(() => f.asked.some(decision => decision.kind === 'order'), 'order question');
+  let autopilot = f.autopilots.find('hive-fe');
+  assert.equal(autopilot.items[0]!.state, 'failed'); assert.match(autopilot.items[0]!.note!, /Blocked 2 times: E2E_PASSWORD/);
+  assert.ok(f.reports.some(report => /blocked 2 times on step 1 for the same reason[\s\S]*Fix the cause/.test(report.text)), 'you are told what needs fixing');
+  assert.equal(f.specs.filter(spec => spec.name.startsWith('hive-fe-1') && spec.id.includes('-step-')).length, 2, 'no third attempt at the same wall');
+  await f.cycle(4);
+  autopilot = f.autopilots.find('hive-fe');
+  assert.equal(autopilot.items[1]!.state, 'todo', 'the next item builds on the first, so it waits');
+  const order = f.autopilots.decisions().find(item => item.decision.kind === 'order')!.decision;
+  assert.deepEqual(order.options, ['retry', 'skip']); assert.equal(order.fallback, undefined, 'Jarvis does not guess past a broken base');
+  await f.autopilots.decide('hive-fe', order.id, 'skip');
+  await f.until(() => f.autopilots.find('hive-fe').state === 'done', 'done');
+  assert.deepEqual(items(f.autopilots.find('hive-fe')), ['Settings page:skipped', 'Dashboard widgets:done']);
+});
+
+test('when nothing can run and questions wait, you are told at once, not in the next digest', async context => {
+  const f = await fixture(context);
+  await f.autopilots.define(f.spec({ preset: 'balanced', whileWaiting: 'hold', digestHours: 12 }), '/repos/hive');
+  f.override(spec => spec.id.includes('-step-') ? 'Need the key.\nSTEP RESULT: blocked - missing API key' : '');
+  await f.autopilots.start('hive-fe');
+  await f.until(() => f.escalated.length > 0, 'escalation');
+  await f.cycle(1);
+  assert.ok(!f.reports.some(report => /nothing is running/.test(report.text)), 'a short grace period first');
+  f.advance(3 * 60_000); await f.cycle(2);
+  const stalls = () => f.reports.filter(report => /nothing is running/.test(report.text));
+  assert.equal(stalls().length, 1); assert.match(stalls()[0]!.text, /missing API key/);
+  f.advance(30 * 60_000); await f.cycle(3);
+  assert.equal(stalls().length, 1, 'told once per stall');
+});
+
+test('facts from NOTE+ lines brief later items, the rules survive a long brief, and work time includes missions', async context => {
+  const f = await fixture(context);
+  await f.autopilots.define(f.spec({ endpoint: 'E'.repeat(2000), playbook: 'P'.repeat(4000) }), '/repos/hive');
+  f.override(spec => spec.id.includes('-step-') && spec.name.startsWith('hive-fe-1') ? 'Done.\nNOTE+ Run e2e on the isolated 4173 stack with .tmp/stack.env\nSTEP RESULT: done' : '');
+  await f.autopilots.start('hive-fe');
+  await f.until(() => f.autopilots.find('hive-fe').state === 'done', 'done');
+  const autopilot = f.autopilots.find('hive-fe');
+  assert.deepEqual(autopilot.notes, ['Run e2e on the isolated 4173 stack with .tmp/stack.env']);
+  assert.doesNotMatch(autopilot.items[0]!.summary ?? '', /NOTE\+/);
+  const second = f.specs.find(spec => spec.id.includes('-plan') && spec.name.startsWith('hive-fe-2'))!;
+  assert.match(second.prompt, /What earlier items found[\s\S]*isolated 4173 stack/);
+  for (const spec of f.specs.filter(item => item.id.includes('-plan'))) {
+    assert.match(spec.prompt, /Do not push, merge or deploy/, 'the rules are never cut off');
+    assert.match(spec.prompt, /add a line "NOTE\+ <fact>"/);
+    assert.match(spec.prompt, /check its pipeline result, not just that the branch exists/);
+  }
+  const missionMs = f.missions.list().reduce((sum, mission) => sum + mission.usedMs, 0);
+  assert.ok(missionMs > 0 && f.autopilots.workMs(autopilot) >= missionMs, 'minutes of work count the missions');
+});
+
+test('a reviewer that cannot review is not counted as an approval', async context => {
+  const f = await fixture(context);
+  await f.autopilots.define(f.spec({ reviewer: 'codex', roadmap: '- [ ] Forms resume' }), '/repos/hive');
+  f.override(spec => /-review-/.test(spec.id) ? 'Format: REVIEW: approve\nThe diff only deletes six uploads.\nREVIEW: cannot-review - the diff has none of the described Forms work' : '');
+  await f.autopilots.start('hive-fe');
+  await f.until(() => f.autopilots.find('hive-fe').state === 'done', 'done');
+  const autopilot = f.autopilots.find('hive-fe');
+  assert.match(autopilot.items[0]!.reviewNote!, /none of the described Forms work/);
+  assert.ok(!autopilot.log.some(entry => /codex approved/.test(entry.text)), 'never logged as approved');
+  assert.ok(f.reports.some(report => /is not reviewed: codex could not review it/.test(report.text)));
+  assert.deepEqual(items(autopilot), ['Forms resume:done'], 'no fix item: there is nothing to fix, only to check');
+});
+
+test('Autopilot missions carry the push opt-in, and only when it is on', async context => {
+  const f = await fixture(context);
+  await f.autopilots.define(f.spec({ mode: 'full', pushBranches: true, roadmap: '- [ ] Publish' }), '/repos/hive');
+  await f.autopilots.start('hive-fe');
+  await f.until(() => f.specs.some(spec => spec.id.includes('-step-')), 'a step');
+  assert.deepEqual(f.specs.find(spec => spec.id.includes('-step-'))!.allow, { branches: true });
+  assert.match(f.specs.find(spec => spec.id.includes('-plan'))!.prompt, /Do not merge or deploy\. Push only when/);
+  assert.equal(f.specs.find(spec => spec.id.includes('-plan'))!.allow, undefined, 'planning is read-only and gets nothing extra');
 });

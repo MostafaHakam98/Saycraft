@@ -4,7 +4,8 @@
  *
  *   auto    Jarvis takes the default below, carries on, and mentions it in the next digest.
  *   notify  The same, and you get a message right away.
- *   ask     Jarvis asks you on your channel; that item waits, other roadmap items continue (unless "hold" is chosen).
+ *   ask     Jarvis asks you on your channel; that item waits. Later items wait too when the roadmap runs in order (the
+ *           default); independent items continue.
  *   stop    Jarvis asks you and the whole Autopilot waits for your answer.
  */
 export const RULE_KEYS = ['plan', 'checkpoint', 'failure', 'blocked', 'restart', 'budget', 'roadmap', 'review', 'endpoint', 'quota', 'item'] as const;
@@ -13,7 +14,7 @@ export type RuleAction = 'auto' | 'notify' | 'ask' | 'stop';
 export const RULE_ACTIONS: { value: RuleAction; label: string; hint: string }[] = [
   { value: 'auto', label: 'Handle it', hint: 'Take the default and carry on; it appears in the digest.' },
   { value: 'notify', label: 'Handle and tell me', hint: 'Take the default, carry on, and message me now.' },
-  { value: 'ask', label: 'Ask me', hint: 'Wait for my answer on this item; other items continue.' },
+  { value: 'ask', label: 'Ask me', hint: 'Wait for my answer on this item; later items wait too unless the roadmap items are independent.' },
   { value: 'stop', label: 'Stop and ask', hint: 'Pause the whole Autopilot until I answer.' },
 ];
 export interface RuleInfo { key: RuleKey; label: string; auto: string; actions: RuleAction[] }
@@ -22,7 +23,7 @@ export const RULES: RuleInfo[] = [
   { key: 'plan', label: 'A roadmap item has a plan', auto: 'Approve it and start.', actions: ALL },
   { key: 'checkpoint', label: 'A risky step finished (checkpoint)', auto: 'Continue to the next step.', actions: ALL },
   { key: 'failure', label: 'A step keeps failing its check', auto: 'Retry with the failure output, then set the item aside and move on. Set-aside items get a second pass at the end.', actions: ALL },
-  { key: 'blocked', label: 'The agent needs information or access', auto: 'Retry once, telling it to choose the most reasonable assumption and record it; then set the item aside.', actions: ALL },
+  { key: 'blocked', label: 'The agent needs information or access', auto: 'Retry once, telling it to choose the most reasonable assumption and record it; then set the item aside. Whatever the rule, the same block twice in a row sets the item aside, because another retry will not get past it.', actions: ALL },
   { key: 'restart', label: 'Jarvis restarted during a step', auto: 'Run the interrupted step again.', actions: ALL },
   { key: 'budget', label: 'An item runs past its time budget', auto: 'Extend once, then set the item aside.', actions: ALL },
   { key: 'roadmap', label: 'The agent proposes roadmap changes', auto: 'Apply them (at most five per item) and keep going.', actions: ALL },
@@ -55,6 +56,8 @@ export type AutopilotState = 'draft' | 'running' | 'paused' | 'stopped' | 'done'
 export type ItemState = 'todo' | 'active' | 'waiting' | 'review' | 'finishing' | 'done' | 'failed' | 'skipped';
 export interface Limits { itemMinutes: number; hours: number; retries: number; endpointRounds: number; reserve: number }
 export const DEFAULT_LIMITS: Limits = { itemMinutes: 90, hours: 72, retries: 2, endpointRounds: 2, reserve: 10 };
+/** New Autopilots take the default answer after this many hours, so a question asked at night does not stop the run until morning. */
+export const DEFAULT_ANSWER_HOURS = 4;
 export interface ReadinessCheck { id: string; label: string; level: 'ok' | 'warning' | 'blocked'; detail: string }
 /** What Autopilot will treat as work and as criteria in a roadmap file (or one section of it). */
 export interface RoadmapPreview {

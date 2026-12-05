@@ -345,7 +345,8 @@ export class ClaudeAgent implements Agent {
         const answer = await hooks.ask({ kind: 'plan', plan: text(toolInput.plan) }, asking);
         return answer.kind === 'plan' && answer.approve ? { behavior: 'allow', updatedInput: toolInput } : { behavior: 'deny', message: 'The user wants to keep planning. Ask what to change.' };
       }
-      if (input.mode === 'full') return { behavior: 'allow', updatedInput: toolInput };
+      // Full access allows outright, except unattended: then the host decides, so the refusal list holds for Claude too.
+      if (input.mode === 'full' && !input.unattended) return { behavior: 'allow', updatedInput: toolInput };
       const described = describeClaudeTool(tool, toolInput, input.cwd);
       const answer = await hooks.ask({ kind: 'permission', title: `${described.title}${described.detail ? ` ${described.detail}` : ''}`, ...(described.preview ? { detail: described.preview } : {}), canAlways: !!options.suggestions?.length }, asking);
       if (answer.kind !== 'permission' || answer.decision === 'deny') return { behavior: 'deny', message: 'The user denied this action.' };

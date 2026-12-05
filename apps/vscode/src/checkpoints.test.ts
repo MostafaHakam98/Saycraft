@@ -7,26 +7,27 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { Checkpoints, CHECKPOINT_LIMITS, checkpointBudget, type CheckpointLimits } from './checkpoints.js';
+import { testGit } from './fixtures/git.js';
 const exec = promisify(execFile);
 async function fixture(t: { after(fn: () => Promise<void>): void }, limits?: Partial<CheckpointLimits>) {
   const base = await mkdtemp(join(tmpdir(), 'jarvis-checkpoints-'));
   t.after(() => rm(base, { recursive: true, force: true }));
   const cwd = join(base, 'repo'), storage = join(base, 'storage'), locks = join(base, 'locks');
-  await mkdir(cwd); await exec('safe-git', ['init', cwd]);
+  await mkdir(cwd); await testGit(['init', cwd]);
   const directory = join(storage, 'checkpoints', createHash('sha256').update(cwd).digest('hex'));
   return { cwd, storage, locks, directory, checkpoints: new Checkpoints(cwd, storage, locks, { ...CHECKPOINT_LIMITS, ...limits }),
     write: (name: string, text: string | Buffer) => writeFile(join(cwd, name), text),
     /** Staged files count as unchanged: Git already holds their contents. */
-    stage: (...names: string[]) => exec('safe-git', ['-C', cwd, 'add', ...names]),
+    stage: (...names: string[]) => testGit(['-C', cwd, 'add', ...names]),
     manifest: async (id: string) => JSON.parse(await readFile(join(directory, id + '.json'), 'utf8')),
     blobs: () => readdir(join(directory, 'blobs')) };
 }
 test('checkpoint restores selected added/deleted/modified files to the dirty baseline without changing Git history', async t => {
   const f = await fixture(t);
   await f.write('a.ts', 'original'); await f.write('deleted.ts', 'keep');
-  await exec('safe-git', ['-C', f.cwd, 'add', 'a.ts', 'deleted.ts']);
+  await testGit(['-C', f.cwd, 'add', 'a.ts', 'deleted.ts']);
   await f.write('a.ts', 'my uncommitted edit');
-  const beforeIndex = await exec('safe-git', ['-C', f.cwd, 'ls-files', '--stage']);
+  const beforeIndex = await testGit(['-C', f.cwd, 'ls-files', '--stage']);
   const run = await f.checkpoints.begin('Fix code'); assert.ok(run);
   await f.write('a.ts', 'agent edit'); await f.write('added.ts', 'new'); await rm(join(f.cwd, 'deleted.ts')); await run.finish();
   const item = (await f.checkpoints.list())[0]!;
@@ -39,7 +40,7 @@ test('checkpoint restores selected added/deleted/modified files to the dirty bas
   assert.equal(await readFile(join(f.cwd,'deleted.ts'),'utf8'), 'keep');
   await f.checkpoints.restore(item.id, ['added.ts'], true);
   await assert.rejects(readFile(join(f.cwd,'added.ts')), /ENOENT/);
-  assert.equal((await exec('safe-git', ['-C', f.cwd, 'ls-files', '--stage'])).stdout, beforeIndex.stdout);
+  assert.equal((await testGit(['-C', f.cwd, 'ls-files', '--stage'])).stdout, beforeIndex.stdout);
 });
 test('later edits reject the entire selection before any restore; path traversal and symlink replacements are refused', async t => {
   const f = await fixture(t); await f.write('a.ts', 'a'); await f.write('b.ts', 'b');

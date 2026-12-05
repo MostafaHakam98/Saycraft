@@ -1394,8 +1394,9 @@ body[data-jarvis-theme]:not([data-jarvis-theme="host"]) {
   .checkpointFileHead, .checkpointDiffTools { padding-block: 6px; }
   .checkpointSegments { flex: 1 1 100%; }
   .checkpointSegment { flex: 1; padding-inline: 4px; }
-  .checkpointDiffTools { gap: 6px 8px; }
-  .checkpointExpand { padding-inline: 4px; }
+  /* When the tools wrap to three rows, keep them compact so the code preview stays readable. */
+  .checkpointDiffTools { gap: 4px 8px; }
+  .checkpointExpand { padding: 1px 4px; }
   .checkpointActions { padding-inline: 12px; }
   .checkpointActionRow .checkpointRestore { flex: 1 1 100%; margin-left: 0; }
 }

@@ -26,3 +26,18 @@ test('unattended runs refuse what stays yours: publishing, merging, privilege, d
   for (const [title, reason] of cases) assert.match(unattendedRefusal(ask(title), root) ?? 'allowed', reason, title);
   assert.equal(unattendedRefusal({ kind: 'questions', questions: [] } as never, root), undefined, 'only permission requests are judged');
 });
+
+test('an Autopilot that allows branch work may push feature branches and rebase or merge locally, and nothing more', () => {
+  const branches = { branches: true };
+  for (const title of ['Bash safe-git push -u origin FT-frontend-next-port-forms-HA', 'Bash git push origin HEAD', 'Bash git -C .claude/worktrees/forms rebase origin/devel',
+    'Bash safe-git merge origin/devel', 'Bash git push --set-upstream origin FIX-thing-HA'])
+    assert.equal(unattendedRefusal(ask(title), root, branches), undefined, title);
+  const cases: [string, RegExp][] = [
+    ['Bash git push --force origin FT-x-HA', /force/], ['Bash git push -f', /force/], ['Bash git push --force-with-lease origin FT-x-HA', /force/],
+    ['Bash git push origin +FT-x-HA', /force/], ['Bash git push origin --delete FT-x-HA', /deletions/], ['Bash git push origin :FT-x-HA', /deleting/],
+    ['Bash git push origin devel', /protected/], ['Bash git push origin HEAD:main', /protected/], ['Bash git push --all', /force pushes, mirror/],
+    ['Bash git filter-repo --path secrets', /history/], ['Bash glab mr merge 42', /merge requests/], ['Bash git reset --hard origin/devel', /discards/],
+  ];
+  for (const [title, reason] of cases) assert.match(unattendedRefusal(ask(title), root, branches) ?? 'allowed', reason, title);
+  assert.match(unattendedRefusal(ask('Bash git push origin FT-x-HA'), root) ?? 'allowed', /pushing/, 'without the opt-in a push stays refused');
+});

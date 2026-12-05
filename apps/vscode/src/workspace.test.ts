@@ -10,6 +10,7 @@ import { ClientMessageSchema, type HostMessage, type ViewState, type WorkspaceHo
 import { UsageLimitReached, type Agent, type Completion, type SteerResult, type TurnHooks, type TurnInput } from './agents/types.js';
 import type { Memento, Platform } from './platform.js';
 import { HistoryStore } from './history.js';
+import { testGit } from './fixtures/git.js';
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 function memory(): Memento {
@@ -384,7 +385,7 @@ test('Catch-up is owned by the workspace: requests are validated, and resuming o
   Object.assign(process.env, { HOME: join(root, 'home'), CODEX_HOME: join(root, 'home', '.codex'), CLAUDE_CONFIG_DIR: join(root, 'home', '.claude') });
   t.after(async () => { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } await rm(root, { recursive: true, force: true }); });
   const repo = join(root, 'repo'); await makeDir(repo);
-  await promisify(execFile)('safe-git', ['init', '-q', repo]);
+  await testGit(['init', '-q', repo]);
   const base = { ...platform(), folder: { path: repo, name: 'repo' }, storage: join(root, 'storage') };
   const f = fixture(base);
   await f.workspace.receive({ type: 'workspaceReady' });

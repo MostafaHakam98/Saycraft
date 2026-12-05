@@ -7,7 +7,7 @@ import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { ClaudeAgent, claudeFailure, claudeUsage, describeClaudeTool, friendlyClaudeError, type ClaudeSdk } from './claude.js';
 import { tidyCommand, UsageLimitReached } from './types.js';
 import { ActionFailure } from '@jarvis/audio/errors';
-import { CodexAgent, PLAN_PREFIX, codexFailure, codexItemEvent, friendlyCodexError, unwrapCommand, codexUsage } from './codex.js';
+import { CodexAgent, PLAN_PREFIX, codexFailure, codexPolicy, codexItemEvent, friendlyCodexError, unwrapCommand, codexUsage } from './codex.js';
 import type { AgentEvent, Answer, Ask, TurnHooks } from './types.js';
 
 function hooks(answers: Answer[] = []) {
@@ -1038,4 +1038,12 @@ test('Claude retries without the thinking display option on a CLI that does not 
   assert.equal(seen.length, 2); assert.equal(seen[1]?.extraArgs, undefined);
   assert.ok(run.events.some(event => event.type === 'status' && /cannot share its reasoning/.test(event.text)));
   assert.equal(run.events.at(-1)?.type, 'done');
+});
+
+test('Codex in an unattended Autopilot turn works in a networked workspace sandbox and sends its requests to Jarvis', () => {
+  const unattended = codexPolicy({ mode: 'full', unattended: true });
+  assert.equal(unattended.approvalPolicy, 'on-request', 'requests reach the host, which applies the refusal list');
+  assert.deepEqual([unattended.sandbox, unattended.sandboxPolicy.type, unattended.sandboxPolicy.networkAccess], ['workspace-write', 'workspaceWrite', true], 'installs and fetches need no phone approval');
+  assert.equal(codexPolicy({ mode: 'full' }).approvalPolicy, 'never', 'a local full-access turn is unchanged');
+  assert.equal(codexPolicy({ mode: 'auto', unattended: true }).sandboxPolicy.networkAccess, false, 'only full mode is affected');
 });

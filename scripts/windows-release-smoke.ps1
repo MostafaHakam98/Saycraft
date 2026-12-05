@@ -26,7 +26,7 @@ try {
         if ((Get-FileHash -LiteralPath $installedFile).Hash -ne (Get-FileHash -LiteralPath $sourceFile).Hash) { throw "Installed setup resource is stale: $name" }
     }
     $sourceDist = Join-Path $root 'apps/desktop/dist'
-    foreach ($file in Get-ChildItem -LiteralPath $sourceDist -Recurse -File | Where-Object Extension -ne '.map') {
+    foreach ($file in Get-ChildItem -LiteralPath $sourceDist -Recurse -File | Where-Object { $_.Extension -ne '.map' -and !$_.Name.EndsWith('.d.ts') }) {
         $relative = $file.FullName.Substring($sourceDist.Length + 1)
         $installedFile = Join-Path $install "resources/app/dist/$relative"
         if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $installedFile).Hash) { throw "Installed payload is stale: $relative" }

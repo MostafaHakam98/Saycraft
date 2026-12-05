@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { AgentId } from '../../../vscode/src/agents/types.js';
+import type { UnattendedAllow } from '../../../vscode/src/unattended.js';
 import type { DesktopState } from '../platform.js';
 import type { JsonFile } from '../store.js';
 import type { Pairing } from './bridge.js';
@@ -30,7 +31,8 @@ export interface Routine {
 }
 /** What a separate agent session needs: routines and mission steps both run through it. */
 /** full: an unattended Autopilot turn whose own requests Jarvis approves (within the refusal list); only set locally. */
-export type SessionTask = Pick<Routine, 'id' | 'name' | 'agent' | 'prompt'> & { mode: RoutineMode | 'full' };
+/** allow: what an Autopilot's owner permitted beyond the unattended refusal list (full mode only). */
+export type SessionTask = Pick<Routine, 'id' | 'name' | 'agent' | 'prompt'> & { mode: RoutineMode | 'full'; allow?: UnattendedAllow };
 export type RoutineInput = Pick<Routine, 'name' | 'repository' | 'repositoryPath' | 'prompt' | 'agent' | 'mode' | 'schedule'> & Partial<Pick<Routine, 'catchUp' | 'notify' | 'destinations' | 'timeoutMinutes'>>;
 export type RoutineConfig = Partial<Pick<Routine, 'agent' | 'mode' | 'prompt' | 'schedule' | 'catchUp' | 'notify' | 'destinations' | 'timeoutMinutes'>>;
 interface RoutineHost {

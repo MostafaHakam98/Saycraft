@@ -17,6 +17,11 @@ function Invoke-ToolProcess([string]$File, [string[]]$Arguments, [int]$TimeoutSe
         if ($process.ExitCode -ne 0) { throw "Selected tool installer exited with code $($process.ExitCode)." }
     } finally { $process.Dispose() }
 }
+function Get-Sha256([string]$File) {
+    # .NET directly: Get-FileHash can be missing when Windows PowerShell inherits another edition's module path.
+    $stream = [IO.File]::OpenRead($File); $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose(); $stream.Dispose() }
+}
 function Assert-DownloadHash([string]$File, [string]$Expected) {
-    if ($Expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Expected.ToLowerInvariant()) { throw 'Download failed SHA-256 verification. Nothing was executed.' }
+    if ($Expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-Sha256 $File) -ne $Expected.ToLowerInvariant()) { throw 'Download failed SHA-256 verification. Nothing was executed.' }
 }

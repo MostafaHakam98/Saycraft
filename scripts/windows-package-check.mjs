@@ -17,7 +17,8 @@ async function compareDist(relative = '') {
   for (const entry of await readdir(join(root, 'apps/desktop/dist', relative), { withFileTypes: true })) {
     const file = join(relative, entry.name);
     if (entry.isDirectory()) count += await compareDist(file);
-    else if (!file.endsWith('.map')) {
+    // Source maps and type declarations are build output, not runtime payload; packaging leaves both out.
+    else if (!file.endsWith('.map') && !file.endsWith('.d.ts')) {
       assert.equal(sha256(await readFile(join(appRoot, 'resources/app/dist', file))), sha256(await readFile(join(root, 'apps/desktop/dist', file))), `Stale payload: ${file}`);
       count++;
     }

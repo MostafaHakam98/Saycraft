@@ -5,6 +5,7 @@ import type { DesktopState } from '../platform.js';
 import type { JsonFile } from '../store.js';
 import type { Pairing } from './bridge.js';
 import type { Outbox } from './outbox.js';
+import type { UnattendedAllow } from '../../../vscode/src/unattended.js';
 
 /**
  * Mission control with one executor: a durable objective, an approved plan, one step at a time, verification run by
@@ -16,6 +17,10 @@ export interface Evidence { command: string; exitCode: number | null; passed: bo
 export interface MissionStep {
   id: number; title: string; instructions: string; verify?: string; checkpoint: boolean; dependsOn: number[];
   state: StepState; attempts: number; agent?: AgentId; startedAt?: number; endedAt?: number; report?: string; evidence?: Evidence; problem?: string;
+  /** The planner's time for this step and for its verification, in minutes (the budget's step time and 10 when absent). */
+  minutes?: number; verifyMinutes?: number;
+  /** Every run of this step, owner retries included; attempts restarts at 0 on a retry, runs never does. */
+  runs?: number;
 }
 export type MissionState = 'planning' | 'awaiting' | 'ready' | 'running' | 'done' | 'failed' | 'aborted';
 export type DecisionKind = 'plan' | 'checkpoint' | 'step-failed' | 'interrupted' | 'budget' | 'planning-failed' | 'final-failed';
@@ -25,7 +30,7 @@ export interface Budget { maxSteps: number; maxMinutes: number; stepMinutes: num
 export interface Mission {
   id: string; name: string; objective: string; acceptance: string[]; repository: string; repositoryPath: string;
   agent: AgentId; mode: MissionMode; owner: Pick<Pairing, 'userId' | 'chatId'>; destinations: string[];
-  state: MissionState; phase?: 'plan' | 'step' | 'final'; steps: MissionStep[]; finalVerify?: string; finalEvidence?: Evidence; risks?: string[];
+  state: MissionState; phase?: 'plan' | 'step' | 'final'; steps: MissionStep[]; finalVerify?: string; finalVerifyMinutes?: number; finalEvidence?: Evidence; risks?: string[];
   verdict?: 'verified' | 'partially verified' | 'unverified'; decision?: Decision; notes?: string;
   createdAt: number; updatedAt: number; budget: Budget; usedMs: number; log: { at: number; text: string }[];
   /** The Autopilot that opened this mission for one of its roadmap items; it answers or escalates the decisions. */
@@ -34,11 +39,13 @@ export interface Mission {
   waitUntil?: number;
   /** Autopilot reports outcomes itself, so this mission sends no report of its own. */
   quiet?: boolean;
+  /** What the Autopilot's owner allowed beyond the unattended refusal list. */
+  allow?: UnattendedAllow;
 }
 /** session: one stable agent-session scope per mission, so each step does not add saved state. */
 /** full: an unattended Autopilot item; Jarvis approves the agent's requests within its refusal list. Only Autopilot sets it. */
 export type MissionMode = 'ask' | 'auto' | 'full';
-export interface MissionSpec { id: string; session: string; name: string; prompt: string; agent: AgentId; mode: MissionMode; repository: string; repositoryPath: string }
+export interface MissionSpec { id: string; session: string; name: string; prompt: string; agent: AgentId; mode: MissionMode; repository: string; repositoryPath: string; allow?: UnattendedAllow }
 export interface MissionHost {
   state: JsonFile<DesktopState>; pairing(): Pairing | undefined; available(): boolean; outbox: Outbox;
   /** Runs one agent turn in a separate session and returns its written reply. */
@@ -68,27 +75,35 @@ export function isLimit(error: unknown): error is Error {
 }
 const DONE: StepState[] = ['verified', 'claimed', 'skipped'];
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
-const COMMAND = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 300 && !/[\0\r\n]/.test(value);
+/** Verification commands: one line. Long enough for a `cd <worktree> && ...` prefix plus a focused check. */
+const VERIFY_LIMIT = 1000;
+const COMMAND = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= VERIFY_LIMIT && !/[\0\r\n]/.test(value);
+const DEFAULT_VERIFY_MINUTES = 10; const MAX_VERIFY_MINUTES = 30; const MAX_STEP_MINUTES = 240;
+/** A whole number of minutes from the planner, within limits; undefined when absent or unusable. */
+const minutes = (value: unknown, max: number) => typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.min(Math.round(value), max) : undefined;
+const RETRIED = 'The owner chose to retry without new instructions. The previous attempt reported:';
+/** Mission replies are read by Jarvis and briefed into later steps, so personal reply templates only add noise. */
+const MACHINE_READ = 'Jarvis reads your reply: do not add sign-offs, handoff receipts or report templates from your personal instructions.';
 const ICON: Record<StepState, string> = { pending: '·', running: '▶', claimed: '◐', verified: '✓', failed: '✗', skipped: '↷', interrupted: '!' };
 export const OPTION_LABEL: Record<DecisionOption, string> = { approve: 'Approve plan', replan: 'Re-plan', continue: 'Continue', retry: 'Retry', skip: 'Skip', abort: 'Abort', extend: 'Extend budget' };
 
 /** The plan rules the planner prompt states, so the planner writes to the limits parsePlan holds a plan to. */
-const PLAN_RULES = 'Jarvis runs each "verify" and "finalVerify" from the repository root, and each must be a single line of at most 300 characters: give the one most telling check, or leave verify out rather than chaining many commands. Keep each title under 160 characters and each step\'s instructions under 4000. Steps are numbered from 1 in the order given; "dependsOn" lists only earlier step numbers.';
+const PLAN_RULES = `Jarvis runs each "verify" and "finalVerify" from the repository root, and each must be a single line of at most ${VERIFY_LIMIT} characters: give the one most telling check (cd into a worktree first if the work lives there), or leave verify out rather than chaining many commands. A check gets ${DEFAULT_VERIFY_MINUTES} minutes; a slower one sets "verifyMinutes" (at most ${MAX_VERIFY_MINUTES}) on its step, or "finalVerifyMinutes" for the final check. A step that needs longer than the default step time (building and running an end-to-end stack, for example) sets "minutes" (at most ${MAX_STEP_MINUTES}). Keep each title under 160 characters and each step's instructions under 4000. Steps are numbered from 1 in the order given; "dependsOn" lists only earlier step numbers.`;
 /** Why the planner's verification command is unusable, for the owner; undefined when it is usable or absent. */
 function unusableCommand(value: unknown): string | undefined {
   if (value === undefined || value === null || COMMAND(value) || (typeof value === 'string' && !value.trim())) return undefined;
   if (typeof value !== 'string') return `it was ${Array.isArray(value) ? 'a list' : `a ${typeof value}`}, not one command`;
-  return /[\0\r\n]/.test(value) ? 'it spanned more than one line' : `it had ${value.length} characters, over the 300 limit`;
+  return /[\0\r\n]/.test(value) ? 'it spanned more than one line' : `it had ${value.length} characters, over the ${VERIFY_LIMIT} limit`;
 }
 /**
  * Extracts the planner's JSON plan: the last fenced json block, else the last parseable object.
  * Only a plan with no usable work is rejected. A field that breaks a limit is dropped or shortened instead, and each
  * change is returned in warnings for the owner to see before approving.
  */
-export function parsePlan(text: string, maxSteps = MAX_STEPS): { steps: Omit<MissionStep, 'state' | 'attempts'>[]; finalVerify?: string; risks: string[]; warnings: string[] } {
+export function parsePlan(text: string, maxSteps = MAX_STEPS): { steps: Omit<MissionStep, 'state' | 'attempts'>[]; finalVerify?: string; finalVerifyMinutes?: number; risks: string[]; warnings: string[] } {
   const fenced = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map(match => match[1]!);
   const candidates = [...fenced.reverse(), ...(text.lastIndexOf('{') >= 0 ? [text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)] : [])];
-  let data: { steps?: unknown; finalVerify?: unknown; risks?: unknown } | undefined;
+  let data: { steps?: unknown; finalVerify?: unknown; finalVerifyMinutes?: unknown; risks?: unknown } | undefined;
   for (const candidate of candidates) { try { const parsed = JSON.parse(candidate); if (parsed && typeof parsed === 'object' && Array.isArray(parsed.steps)) { data = parsed; break; } } catch { /* next */ } }
   if (!data) throw new Error('The planner did not return a JSON plan.');
   const raw = data.steps as unknown[];
@@ -110,12 +125,15 @@ export function parsePlan(text: string, maxSteps = MAX_STEPS): { steps: Omit<Mis
     const dependsOn = listed.filter(id => Number.isInteger(id) && id >= 1 && id <= index);
     if (dependsOn.length < listed.length) changes.push('dependencies that were not earlier steps were removed');
     if (changes.length) warnings.push(`Step ${index + 1}: ${changes.join(', and ')}.`);
-    return { id: index + 1, title: clip(title, 160), instructions: clip(instructions, 4000), ...(COMMAND(step.verify) ? { verify: step.verify.trim() } : {}), checkpoint: step.checkpoint === true, dependsOn: [...new Set(dependsOn)] };
+    const stepMinutes = minutes(step.minutes, MAX_STEP_MINUTES); const verifyMinutes = minutes(step.verifyMinutes, MAX_VERIFY_MINUTES);
+    return { id: index + 1, title: clip(title, 160), instructions: clip(instructions, 4000), ...(COMMAND(step.verify) ? { verify: step.verify.trim() } : {}), checkpoint: step.checkpoint === true, dependsOn: [...new Set(dependsOn)],
+      ...(stepMinutes ? { minutes: stepMinutes } : {}), ...(verifyMinutes ? { verifyMinutes } : {}) };
   });
   const unusableFinal = unusableCommand(data.finalVerify);
   if (unusableFinal) warnings.push(`The final verification command was dropped because ${unusableFinal}.`);
   const risks = Array.isArray(data.risks) ? data.risks.filter((risk): risk is string => typeof risk === 'string').slice(0, 5).map(risk => clip(risk, 300)) : [];
-  return { steps, ...(COMMAND(data.finalVerify) ? { finalVerify: data.finalVerify.trim() } : {}), risks, warnings };
+  const finalMinutes = minutes(data.finalVerifyMinutes, MAX_VERIFY_MINUTES);
+  return { steps, ...(COMMAND(data.finalVerify) ? { finalVerify: data.finalVerify.trim() } : {}), ...(finalMinutes ? { finalVerifyMinutes: finalMinutes } : {}), risks, warnings };
 }
 
 /** Runs a verification command with a time limit, without Jarvis's own secrets in its environment. */
@@ -176,8 +194,13 @@ export class Missions {
   }
   private owned(mission: Mission) { const me = this.host.pairing(); return !!me && me.userId === mission.owner.userId && me.chatId === mission.owner.chatId; }
   list(): Mission[] { return this.all().filter(mission => this.owned(mission)); }
-  /** Missions not yet finished, across owners: the open-mission limit counts these. */
-  openCount(): number { return this.all().filter(item => !['done', 'failed', 'aborted'].includes(item.state)).length; }
+  /**
+   * Missions that can still use the work slot, across owners: the open-mission limit counts these. A mission waiting for
+   * the owner's answer holds nothing, so it does not count; otherwise a few unanswered questions overnight stop all work.
+   */
+  openCount(): number { return this.all().filter(item => !['done', 'failed', 'aborted', 'awaiting'].includes(item.state)).length; }
+  /** Every unfinished mission, waiting ones included: bounded separately so unanswered missions cannot pile up. */
+  private unfinished(): number { return this.all().filter(item => !['done', 'failed', 'aborted'].includes(item.state)).length; }
   find(name: string): Mission { const mission = this.list().find(item => item.name === name || item.id === name); if (!mission) throw new Error('No such mission. Use /mission list.'); return mission; }
   /** Every waiting decision across the owner's missions, oldest first. */
   decisions(): { mission: Mission; decision: Decision }[] {
@@ -187,17 +210,19 @@ export class Missions {
   private ask(mission: Mission, decision: Omit<Decision, 'id' | 'createdAt'>) {
     mission.state = 'awaiting';
     mission.decision = { ...decision, id: randomBytes(4).toString('hex'), createdAt: this.now() };
-    this.note(mission, `Waiting for you: ${decision.kind}`);
+    // The reason goes in the log too: a retry later replaces the step's problem, and the log is what is left to audit.
+    this.note(mission, `Waiting for you: ${decision.kind}. ${decision.text.replace(/\s+/g, ' ')}`);
     void this.host.decide?.(mission).catch(() => {});
   }
   private async save() { try { await this.host.state.save(); } finally { this.host.changed?.(); } }
 
-  async create(input: { name: string; repository: string; repositoryPath: string; objective: string; acceptance?: string[]; agent: AgentId; mode: MissionMode; destinations?: string[]; budget?: Partial<Budget>; autopilot?: string; quiet?: boolean }): Promise<Mission> {
+  async create(input: { name: string; repository: string; repositoryPath: string; objective: string; acceptance?: string[]; agent: AgentId; mode: MissionMode; destinations?: string[]; budget?: Partial<Budget>; autopilot?: string; quiet?: boolean; allow?: UnattendedAllow }): Promise<Mission> {
     const me = this.host.pairing();
     if (!me) throw new Error('Pair your phone first.');
     if (!NAME.test(input.name)) throw new Error('Use a short mission name of lowercase letters, numbers and hyphens.');
     if (this.list().some(item => item.name === input.name)) throw new Error('That mission name already exists. Remove it or choose another.');
-    if (this.all().filter(item => !['done', 'failed', 'aborted'].includes(item.state)).length >= MAX_ACTIVE) throw new Error(`At most ${MAX_ACTIVE} missions can be open at once. Finish or abort one first.`);
+    if (this.openCount() >= MAX_ACTIVE) throw new Error(`At most ${MAX_ACTIVE} missions can be open at once. Finish or abort one first.`);
+    if (this.unfinished() >= MAX_MISSIONS) throw new Error(`${MAX_MISSIONS} missions are unfinished, most of them waiting for your answers. Answer or abort some first.`);
     if (!input.objective.trim() || input.objective.length > 4000) throw new Error('Describe the objective in at most 4000 characters.');
     const acceptance = (input.acceptance ?? []).map(item => item.trim()).filter(Boolean);
     if (acceptance.length > 10 || acceptance.some(item => item.length > 500)) throw new Error('Use at most 10 acceptance criteria of 500 characters each.');
@@ -206,7 +231,7 @@ export class Missions {
     const now = this.now();
     const mission: Mission = { id: randomUUID(), name: input.name, objective: input.objective.trim(), acceptance, repository: input.repository, repositoryPath: input.repositoryPath,
       agent: input.agent, mode: input.mode, owner: { userId: me.userId, chatId: me.chatId }, destinations: input.destinations?.length ? input.destinations : ['telegram'],
-      state: 'planning', steps: [], createdAt: now, updatedAt: now, budget, usedMs: 0, log: [], ...(input.autopilot ? { autopilot: input.autopilot } : {}), ...(input.quiet ? { quiet: true } : {}) };
+      state: 'planning', steps: [], createdAt: now, updatedAt: now, budget, usedMs: 0, log: [], ...(input.autopilot ? { autopilot: input.autopilot } : {}), ...(input.quiet ? { quiet: true } : {}), ...(input.allow?.branches ? { allow: { branches: true } } : {}) };
     this.note(mission, 'Created; planning next.');
     // Keep finished missions as history, but never more than the limit.
     const kept = this.all(); while (kept.length >= MAX_MISSIONS) { const index = kept.findIndex(item => ['done', 'failed', 'aborted'].includes(item.state)); if (index < 0) break; kept.splice(index, 1); }
@@ -239,7 +264,12 @@ export class Missions {
     } else {
       // checkpoint, step-failed, interrupted
       // A note on a retry briefs the next attempt (Autopilot passes the failure output or tells a blocked agent how to proceed).
-      if (step && option === 'retry') { step.state = 'pending'; step.attempts = 0; if (note) step.problem = clip(note, 1500); else delete step.problem; }
+      // A retry without a note keeps what the last attempt reported, so the next one does not walk into the same wall blind.
+      if (step && option === 'retry') {
+        step.state = 'pending'; step.attempts = 0;
+        if (note) step.problem = clip(note, 1500);
+        else if (step.problem && !step.problem.startsWith(RETRIED)) step.problem = `${RETRIED}\n${clip(step.problem, 1200)}\nCheck whether that still holds, and try another way around it before reporting blocked again.`;
+      }
       if (step && option === 'skip') { step.state = 'skipped'; this.note(mission, `Step ${step.id} skipped by the owner.`); }
       mission.state = 'ready'; if (option === 'continue') this.note(mission, 'Checkpoint approved.');
       reply = `${mission.name}: ${option === 'continue' ? 'continuing' : option === 'retry' ? `step ${step?.id} will run again` : `step ${step?.id} skipped`}.`;
@@ -269,7 +299,7 @@ export class Missions {
     if (value.verify) {
       const step = mission.steps.find(item => item.id === value.verify!.step);
       if (!step || !['pending', 'failed', 'interrupted'].includes(step.state)) throw new Error('Choose a step that has not completed.');
-      if (value.verify.command !== undefined && !COMMAND(value.verify.command)) throw new Error('Use a one-line command of at most 300 characters.');
+      if (value.verify.command !== undefined && !COMMAND(value.verify.command)) throw new Error(`Use a one-line command of at most ${VERIFY_LIMIT} characters.`);
       if (value.verify.command) step.verify = value.verify.command.trim(); else delete step.verify;
       this.note(mission, `Verification for step ${step.id} changed by the owner.`);
     }
@@ -291,6 +321,7 @@ export class Missions {
       `Current step ${step.id}: ${step.title}`, step.instructions,
       ...(step.problem ? [`The previous attempt did not pass. Fix this within the step's scope:\n${step.problem}`] : []),
       step.verify ? `After you finish, Jarvis itself runs this verification: \`${step.verify}\`. It must exit 0.` : 'This step has no automatic verification; describe how you checked it.',
+      MACHINE_READ,
       'End your reply with exactly one line: "STEP RESULT: done" or "STEP RESULT: blocked - <reason>".',
     ].join('\n');
   }
@@ -301,17 +332,17 @@ export class Missions {
       ...(mission.acceptance.length ? ['Acceptance criteria:', ...mission.acceptance.map(item => `- ${item}`)] : []),
       ...(mission.notes ? [`The owner asked for these changes to the previous plan: ${mission.notes}`] : []),
       `Break the work into 1 to ${mission.budget.maxSteps} steps that a coding agent completes one at a time, each small enough to review. For each step give a deterministic shell verification command that exits 0 on success when one exists (for example a focused test); Jarvis runs it itself. Set "checkpoint": true where a person should review before continuing, such as before risky, broad or irreversible changes.`,
-      PLAN_RULES,
+      PLAN_RULES, MACHINE_READ,
       'Briefly state your analysis, then end with one fenced json block in exactly this shape:',
       '```json\n{"steps":[{"title":"...","instructions":"...","verify":"npm test -- path","checkpoint":false,"dependsOn":[]}],"finalVerify":"npm test","risks":["..."]}\n```',
     ].join('\n');
   }
   private spec(mission: Mission, suffix: string, prompt: string, mode: MissionMode): MissionSpec {
-    return { id: `${mission.id}-${suffix}`, session: mission.id, name: `${mission.name} ${suffix}`, prompt, agent: mission.agent, mode, repository: mission.repository, repositoryPath: mission.repositoryPath };
+    return { id: `${mission.id}-${suffix}`, session: mission.id, name: `${mission.name} ${suffix}`, prompt, agent: mission.agent, mode, repository: mission.repository, repositoryPath: mission.repositoryPath, ...(mission.allow && mode === 'full' && suffix.startsWith('step-') ? { allow: mission.allow } : {}) };
   }
-  private async verify(command: string, cwd: string, signal: AbortSignal): Promise<Evidence> {
+  private async verify(command: string, cwd: string, signal: AbortSignal, limit = DEFAULT_VERIFY_MINUTES): Promise<Evidence> {
     const at = this.now();
-    const result = await (this.host.verify ?? runCommand)(command, cwd, signal, 10 * 60_000);
+    const result = await (this.host.verify ?? runCommand)(command, cwd, signal, limit * 60_000);
     return { command, at, ...result };
   }
   /** Picks the next unit of work (planning, one step, or final verification) for one mission and runs it. */
@@ -379,6 +410,7 @@ export class Missions {
       const plan = parsePlan(reply, mission.budget.maxSteps);
       mission.steps = plan.steps.map(step => ({ ...step, state: 'pending', attempts: 0 }));
       if (plan.finalVerify) mission.finalVerify = plan.finalVerify; else delete mission.finalVerify;
+      if (plan.finalVerifyMinutes) mission.finalVerifyMinutes = plan.finalVerifyMinutes; else delete mission.finalVerifyMinutes;
       mission.risks = [...plan.risks, ...plan.warnings]; delete mission.notes;
       if (plan.warnings.length) this.note(mission, `Plan adjusted: ${plan.warnings.join(' ')}`);
       this.ask(mission, { kind: 'plan', options: ['approve', 'replan', 'abort'], text: this.planText(mission) });
@@ -389,16 +421,16 @@ export class Missions {
   }
   planText(mission: Mission): string {
     return [`Mission ${mission.name}: proposed plan (${mission.steps.length} steps, ${mission.agent}, ${mission.mode} mode)`, `Objective: ${clip(mission.objective, 400)}`,
-      ...mission.steps.map(step => `${step.id}. ${step.title}${step.checkpoint ? ' [checkpoint]' : ''}${step.dependsOn.length ? ` (after ${step.dependsOn.join(', ')})` : ''}\n   Verify: ${step.verify ? `\`${step.verify}\`` : 'none (agent claim only)'}`),
+      ...mission.steps.map(step => `${step.id}. ${step.title}${step.checkpoint ? ' [checkpoint]' : ''}${step.dependsOn.length ? ` (after ${step.dependsOn.join(', ')})` : ''}${step.minutes ? ` [up to ${step.minutes} min]` : ''}\n   Verify: ${step.verify ? `\`${step.verify}\`${step.verifyMinutes ? ` (${step.verifyMinutes} min)` : ''}` : 'none (agent claim only)'}`),
       ...(mission.finalVerify ? [`Final verification: \`${mission.finalVerify}\``] : []),
       ...(mission.risks?.length ? [`Risks: ${mission.risks.join('; ')}`] : []),
       'Approving allows Jarvis to run these verification commands in the repository.'].join('\n');
   }
   private async step(mission: Mission, step: MissionStep, path: string) {
-    step.state = 'running'; step.attempts++; step.startedAt = this.now(); step.agent = mission.agent; delete step.evidence;
-    this.note(mission, `Step ${step.id} started (${mission.agent}, attempt ${step.attempts}).`);
+    step.state = 'running'; step.attempts++; step.runs = (step.runs ?? 0) + 1; step.startedAt = this.now(); step.agent = mission.agent; delete step.evidence;
+    this.note(mission, `Step ${step.id} started (${mission.agent}, attempt ${step.attempts}${(step.runs ?? 1) > step.attempts ? `, run ${step.runs}` : ''}).`);
     let reply: string;
-    try { reply = await this.execute(mission, 'step', signal => this.host.run(this.spec(mission, `step-${step.id}`, this.capsule(mission, step), mission.mode), signal), mission.budget.stepMinutes); }
+    try { reply = await this.execute(mission, 'step', signal => this.host.run(this.spec(mission, `step-${step.id}`, this.capsule(mission, step), mission.mode), signal), Math.min(step.minutes ?? mission.budget.stepMinutes, mission.budget.maxMinutes)); }
     catch (error) {
       step.endedAt = this.now();
       if (await this.halted(mission, 'step', step)) return;
@@ -417,7 +449,7 @@ export class Missions {
     }
     // The step stays "running" until its check finishes, so a restart during verification is recognised as this step.
     if (step.verify) {
-      const evidence = await this.execute(mission, 'step', signal => this.verify(step.verify!, path, signal), 11);
+      const evidence = await this.execute(mission, 'step', signal => this.verify(step.verify!, path, signal, step.verifyMinutes), (step.verifyMinutes ?? DEFAULT_VERIFY_MINUTES) + 1);
       if (await this.halted(mission, 'step', step)) return;
       step.evidence = evidence;
       if (!evidence.passed) {
@@ -437,7 +469,7 @@ export class Missions {
   }
   private async finish(mission: Mission, accepted: boolean, path?: string) {
     if (!accepted && mission.finalVerify && !mission.finalEvidence?.passed && path) {
-      const evidence = await this.execute(mission, 'final', signal => this.verify(mission.finalVerify!, path, signal), 11);
+      const evidence = await this.execute(mission, 'final', signal => this.verify(mission.finalVerify!, path, signal, mission.finalVerifyMinutes), (mission.finalVerifyMinutes ?? DEFAULT_VERIFY_MINUTES) + 1);
       if (await this.halted(mission, 'final')) return;
       mission.finalEvidence = evidence;
       if (!mission.finalEvidence.passed) {

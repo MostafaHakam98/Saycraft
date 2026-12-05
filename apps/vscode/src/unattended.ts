@@ -21,10 +21,37 @@ const REFUSE: [RegExp, string][] = [
   [/\bcrontab\b|(?:~|\$HOME)\/\.(?:bashrc|zshrc|profile|ssh|gitconfig|config\/)/i, 'it changes your account, not the repository'],
 ];
 
-export function unattendedRefusal(ask: Ask, root: string): string | undefined {
+/**
+ * What an Autopilot's owner allowed beyond the line above. branches: the agent may push feature branches (never by force,
+ * never a protected branch, never deleting one), and rebase or merge locally: for roadmaps whose items publish their own
+ * branch. Everything else on the list stays refused.
+ */
+export interface UnattendedAllow { branches?: boolean }
+const BRANCH_WORK = /\b(?:safe-)?git\s+(?:push|merge|rebase)\b/i;
+const HISTORY_TOOLS = /\bfilter-(?:branch|repo)\b/i;
+const PROTECTED = /(?:^|[\s:/])(?:main|master|devel|develop|development|staging|production|release)(?=\s|$)/i;
+/** Why a push stays refused even when branch work is allowed; undefined for an ordinary feature-branch push. */
+function pushRefusal(text: string): string | undefined {
+  const push = /\b(?:safe-)?git\s+push\b(.*)/i.exec(text)?.[1];
+  if (push === undefined) return undefined;
+  if (/(?:^|\s)(?:-f|--force(?:-with-lease|-if-includes)?(?:=\S*)?|--mirror|--all|--tags|--prune|-d|--delete)(?=\s|$)|\s\+\S/.test(push)) return 'force pushes, mirror pushes and branch deletions are yours';
+  if (/\s:\S/.test(push)) return 'deleting a remote branch is yours';
+  if (PROTECTED.test(push)) return 'protected branches are yours';
+  return undefined;
+}
+
+export function unattendedRefusal(ask: Ask, root: string, allow: UnattendedAllow = {}): string | undefined {
   if (ask.kind !== 'permission') return undefined;
   const text = `${ask.title} ${ask.detail ?? ''}`;
-  for (const [pattern, reason] of REFUSE) if (pattern.test(text)) return reason;
+  for (const [index, [pattern, reason]] of REFUSE.entries()) {
+    if (!pattern.test(text)) continue;
+    // Allowed branch work gets past the first rule only.
+    if (index === 0 && allow.branches && BRANCH_WORK.test(text) && !HISTORY_TOOLS.test(text)) {
+      const refused = pushRefusal(text); if (refused) return refused;
+      continue;
+    }
+    return reason;
+  }
   // Absolute paths must stay inside the repository (or a temporary folder).
   const base = root.replace(/\/+$/, '');
   for (const match of text.matchAll(/(?:^|[\s"'=(:])((?:\/[\w.@+-]+)+\/?)/g)) {
